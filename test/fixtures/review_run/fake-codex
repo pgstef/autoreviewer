@@ -8,14 +8,14 @@
 # commit_files: also commit the files entries.
 # limit_times: the first N calls for the phase hit the usage limit (error + turn.failed, exit 1).
 # limit_agent: only that agent hits the limit.
-# fail_text: turn.failed with that text, exit 1.
+# fail_text: turn.failed with that text, exit 1; fail_agent: only that agent fails.
 
 require 'json'
 require 'fileutils'
 
 Encoding.default_external = Encoding::UTF_8
 
-ENV_SEEN = %w[REVIEW_DONE_FILE REVIEW_RUN CLAUDE_CODE_DISABLE_BACKGROUND_TASKS].freeze
+ENV_SEEN = %w[REVIEW_DONE_FILE REVIEW_RUN REVIEW_BIN CLAUDE_CODE_DISABLE_BACKGROUND_TASKS].freeze
 LIMIT_TEXT = "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage " \
              'to purchase more credits or try again at 3:05 PM.'
 
@@ -59,7 +59,7 @@ limit_times = step['limit_agent'] && step['limit_agent'] != 'codex' ? 0 : step['
 if prior.count { |c| c['agent'] == 'codex' && c['phase'] == phase } < limit_times
   fail_turn(step['limit_text'] || LIMIT_TEXT)
 end
-fail_turn(step['fail_text']) if step['fail_text']
+fail_turn(step['fail_text']) if step['fail_text'] && [nil, 'codex'].include?(step['fail_agent'])
 
 extra = (step['files'] || {}).map do |path, body|
   path = File.expand_path(path)
@@ -94,5 +94,5 @@ puts JSON.generate('type' => 'item.completed',
 puts JSON.generate('type' => 'turn.completed',
                    'usage' => { 'input_tokens' => 40, 'cached_input_tokens' => 30,
                                 'cache_write_input_tokens' => 0, 'output_tokens' => 20,
-                                'reasoning_output_tokens' => 0 })
+                                'reasoning_output_tokens' => 7 })
 exit step['exit']

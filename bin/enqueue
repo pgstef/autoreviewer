@@ -15,8 +15,11 @@ state_dir = File.expand_path(env_or('STATE_DIR', File.join(base_dir, 'state')))
 queue_file = env_or('REVIEW_QUEUE_FILE', File.join(state_dir, 'queue'))
 projects_dir = workspace_dir
 
-if ARGV.empty?
-  puts "Usage: enqueue [project] <topic> [topic ...]"
+args = ARGV.dup
+force = !args.delete('--force').nil?
+
+if args.empty?
+  puts "Usage: enqueue [--force] [project] <topic> [topic ...]"
   puts ""
   puts "Adds topics to the review queue. If the first argument names a"
   puts "project directory in the workspace, it is the project; otherwise the project"
@@ -27,10 +30,10 @@ if ARGV.empty?
   puts "  enqueue pg_tde 123       -> pg_tde pr123  (if topic_prefix: pr)"
   puts "  enqueue [project] commits <from>..<to> -> commit review batch"
   puts "  enqueue pg_tde alice:fix/leak -> pg_tde br-alice__fix-leak  (a fork branch with no PR yet)"
+  puts "  enqueue --force postgres t49610 -> review even above review.max_changed_lines"
   exit 1
 end
 
-args = ARGV.dup
 project = ENV['DEFAULT_PROJECT'].to_s
 if File.directory?(File.join(projects_dir, args.first))
   project = args.shift
@@ -56,6 +59,10 @@ FileUtils.mkdir_p(state_dir)
 # 'commits' is reserved as a form keyword; a project literally named
 # 'commits' must be given explicitly: enqueue commits commits <range>
 if args.first == 'commits'
+  if force
+    puts "ERROR: --force applies to topics, not commit batches"
+    exit 1
+  end
   range = args[1]&.downcase
   unless args.size == 2 && range&.match?(/\A[0-9a-f]{7,40}\.\.[0-9a-f]{7,40}\z/)
     puts "ERROR: usage: enqueue [project] commits <from>..<to> (hex shas)"
@@ -97,6 +104,6 @@ args.each do |raw|
     puts "ERROR: '#{raw}' is not a valid topic"
     exit 1
   end
-  File.open(queue_file, 'a') { |f| f.puts("#{project} #{topic}") }
+  File.open(queue_file, 'a') { |f| f.puts("#{project} #{topic}#{' force' if force}") }
   puts "Queued: #{project} #{topic}"
 end

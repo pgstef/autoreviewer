@@ -38,6 +38,13 @@ class CodexStreamTest < Minitest::Test
     assert_equal 3, r.num_turns
     assert_equal 5, r.duration_ms
     assert_equal({ 'gpt-x' => r.tokens.merge('cost_usd' => nil) }, r.models)
+    assert_equal({ 'reasoning_tokens' => 0 }, r.extra)
+  end
+
+  def test_reasoning_sums_turns
+    evs = [{ 'type' => 'thread.started', 'thread_id' => 't' }] +
+          [3, 4].map { |n| { 'type' => 'turn.completed', 'usage' => { 'output_tokens' => 10, 'reasoning_output_tokens' => n } } }
+    assert_equal({ 'reasoning_tokens' => 7 }, ReviewRun::CodexResult.new(evs, model: 'gpt-x', duration_ms: 5).extra)
   end
 
   def test_error_sample
@@ -97,4 +104,31 @@ class CodexStreamTest < Minitest::Test
     bare = { 'type' => 'item.completed', 'item' => { 'type' => 'file_change' } }
     assert_equal '-> edit: ', ReviewRun::CodexStream.format_event(bare)
   end
+
+  CYBER = 'This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. ' \
+          'Otherwise, confirm that the access_programs.cyber parameter is set to the appropriate tier, and note that ' \
+          'some cybersecurity requests are still limited, even when Daybreak is on.'
+  CYBER_DAYBREAK = 'This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your ' \
+                   "request. If you're doing authorized security work that requires more cyber permissive safeguards, " \
+                   'apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access'
+  CREDITS = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.'
+
+  def test_cyber_flag_is_refusal_not_limit
+    [CYBER, CYBER_DAYBREAK].each do |t|
+      r = limit_result(t)
+      assert r.refused?, t
+      refute r.limit_hit?, t
+    end
+    refute limit_result(usage_limit('try again in 3 days.')).refused?
+    refute result('codex-sample.jsonl').refused?
+  end
+
+  def test_out_of_credits_is_long_limit
+    now = Time.local(2026, 11, 29, 10, 0)
+    r = limit_result(CREDITS)
+    assert r.limit_hit?
+    refute r.refused?
+    assert_equal now + 86_400, r.limit_reset(now)
+  end
 end
+

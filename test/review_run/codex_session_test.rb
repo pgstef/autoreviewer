@@ -8,7 +8,7 @@ require_relative '../../lib/review_run/codex_session'
 
 class CodexSessionTest < Minitest::Test
   FAKE = File.expand_path('../fixtures/review_run/fake-codex', __dir__)
-  ENV_KEYS = %w[FAKE_CLAUDE_PLAN FAKE_CLAUDE_CALLS REVIEW_DONE_FILE].freeze
+  ENV_KEYS = %w[FAKE_CLAUDE_PLAN FAKE_CLAUDE_CALLS REVIEW_DONE_FILE REVIEW_BIN].freeze
   PROMPT = "Phase: a\nOutput directory: out\n\nDo a\n".freeze
 
   def setup
@@ -75,6 +75,13 @@ class CodexSessionTest < Minitest::Test
     assert_equal File.realpath(@dir), File.realpath(c['cwd'])
     assert_equal false, c['done_file_env']
     assert_equal({ 'REVIEW_RUN' => '1', 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS' => '1' }, c['env'])
+  end
+
+  def test_extra_env_reaches_child
+    s = ReviewRun::CodexSession.new(codex_bin: FAKE, workspace_dir: @dir, out: @out, env: { 'REVIEW_BIN' => '/x/bin' })
+    s.run(PROMPT, model: 'gpt-6.2-astra', effort: nil, log: @log)
+    assert_equal '/x/bin', calls.first['env']['REVIEW_BIN']
+    assert_equal '1', calls.first['env']['REVIEW_RUN']
   end
 
   def test_no_effort_flag_when_nil

@@ -9,17 +9,21 @@ module ReviewRun
     # REVIEW_RUN: marker for workspace hooks; done file is review-run's, not the session's
     CHILD_ENV = { 'REVIEW_DONE_FILE' => nil, 'REVIEW_RUN' => '1', 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS' => '1' }.freeze
 
-    def initialize(claude_bin:, workspace_dir:, out:)
+    # env: extra child env, on top of CHILD_ENV
+    def initialize(claude_bin:, workspace_dir:, out:, env: {})
       @claude_bin = claude_bin
+      @env = CHILD_ENV.merge(env)
       @workspace_dir = workspace_dir
       @out = out
     end
 
     # -> [Result or nil, Process::Status, last rejected RateLimit or nil]; raises SystemCallError when claude cannot start
-    def run(prompt, model:, effort:, log:)
+    # tools: built-in tool list for --tools, '' for none
+    def run(prompt, model:, effort:, log:, tools: nil)
       cmd = [@claude_bin, '-p']
       cmd += ['--model', model] if model
       cmd += ['--effort', effort] if effort
+      cmd += ['--tools', tools] if tools
       cmd += %w[--dangerously-skip-permissions --disallowedTools AskUserQuestion
                 --output-format stream-json --verbose]
       FileUtils.mkdir_p(File.dirname(log))
@@ -27,7 +31,7 @@ module ReviewRun
       rate_limit = nil
       status = nil
       File.open(log, 'a') do |lf|
-        Open3.popen2e(CHILD_ENV, *cmd, chdir: @workspace_dir, unsetenv_others: false) do |stdin, io, wait|
+        Open3.popen2e(@env, *cmd, chdir: @workspace_dir, unsetenv_others: false) do |stdin, io, wait|
           begin
             stdin.write(prompt)
           rescue Errno::EPIPE
@@ -46,11 +50,13 @@ module ReviewRun
           status = wait.value
         end
       end
-      [to_result(result_ev), status, rate_limit]
+      result = to_result(result_ev)
+      result.effort = effort if result
+      [result, status, rate_limit]
     end
 
     def version
-      out, = Open3.capture2e(CHILD_ENV, @claude_bin, '--version', unsetenv_others: false)
+      out, = Open3.capture2e(@env, @claude_bin, '--version', unsetenv_others: false)
       out.split.first || 'unknown'
     rescue SystemCallError
       'unknown'

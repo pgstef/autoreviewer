@@ -47,14 +47,20 @@ module ReviewRun
 
   class CodexResult
     NOT_LIMIT_RE = /context/i
-    LIMIT_RE = /usage limit/i
+    LIMIT_RE = /usage limit|out of credits/i
+    # team workspace credits: no reset time in the message
+    CREDITS_RE = /out of credits/i
+    CREDITS_WAIT = 86_400
+    REFUSED_RE = /flagged for possible cybersecurity risk/i
     AT_RE = /try again at (.+?)(?:\.(?:\s|\z)|\z)/mi
     IN_RE = /try again in (\d+)\s*(minute|hour|day)s?/i
     UNITS = { 'minute' => 60, 'hour' => 3600, 'day' => 86_400 }.freeze
     TIME_ONLY_RE = /\A\d{1,2}(?::\d{2}){0,2}\s*(?:am|pm)?\z/i
 
     attr_reader :is_error, :subtype, :text, :cost_usd, :duration_ms,
-                :num_turns, :session_id, :models, :tokens
+                :num_turns, :session_id, :models, :tokens, :reasoning
+    # what the session passed, nil when none
+    attr_accessor :effort
 
     def initialize(events, model:, duration_ms:)
       @duration_ms = duration_ms
@@ -62,6 +68,10 @@ module ReviewRun
       @session_id = events.reverse_each.filter_map { |e| e['thread_id'] if e['type'] == 'thread.started' }.first
       @num_turns = events.count { |e| e['type'] == 'item.completed' }
       @tokens = sum_tokens(events)
+      # part of output
+      @reasoning = events.sum do |e|
+        e['type'] == 'turn.completed' && e['usage'].is_a?(Hash) ? e['usage']['reasoning_output_tokens'].to_i : 0
+      end
       @models = { model => @tokens.merge('cost_usd' => nil) }
       failed = events.select { |e| e['type'] == 'turn.failed' }
       @is_error = !failed.empty? || events.none? { |e| e['type'] == 'turn.completed' }
@@ -69,11 +79,23 @@ module ReviewRun
       @text = final_text(events, failed)
     end
 
+    # usage.json fields
+    def extra
+      { 'reasoning_tokens' => reasoning }
+    end
+
     def limit_hit?
       is_error && text.match?(LIMIT_RE) && !text.match?(NOT_LIMIT_RE)
     end
 
+    # content refused by the provider's safety checks, not a limit
+    def refused?
+      is_error && text.match?(REFUSED_RE)
+    end
+
     def limit_reset(now)
+      return now + CREDITS_WAIT if text.match?(CREDITS_RE)
+
       if (m = text.match(AT_RE))
         t = parse_at(m[1].strip, now)
         return t if t

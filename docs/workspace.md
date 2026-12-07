@@ -47,7 +47,7 @@ Per the example `.gitignore` (`examples/workspace/.gitignore`):
 ```
 
 These are either derived (checkouts, build output) or local run state (worktrees, the current-review symlink, the commit-review ledger) - none of it is meant to travel with the repo.
-`*/builds/<topic>` and `*/review/<topic>` are also pruned automatically once a topic goes untouched for a week (see [setup.md](setup.md#pruning-old-builds-and-worktrees)); nothing you want to keep belongs there.
+`*/builds/<topic>` and `*/review/<topic>` are also pruned automatically once a topic goes untouched for `REVIEW_PRUNE_DAYS` (a week by default) or the project's `prune.days` (see [setup.md](setup.md#pruning-old-builds-and-worktrees)); nothing you want to keep belongs there.
 
 The workspace-root `current-reviews/` is a directory of per-project symlinks into each project's own `current-reviews/`.
 It's rebuilt by the infra script `bin/refresh-current-reviews` - run it by hand if the tree gets out of sync (e.g. after adding a project or pruning findings).
@@ -62,6 +62,10 @@ Each version directory is immutable once written: previous versions are never ed
 - `findings.json` - finding counts by severity (`severity.BUG`, `severity.LIKELY_BUG`, ...), plus `post`, `fyi`, `withdrawn`.
   Written by the review command; the web frontend shows and filters on it.
   `bin/findings-metadata --backfill-counts` fills missing ones by parsing `03-review-validated.md`.
+  `bin/findings-metadata` (run by the runner after every review) also adds `findings`, one entry per finding of `03-review-validated.md` (`title`, `section` confirmed/trivial/downgraded/withdrawn, `severity`, `post`, `found_by`), and `credits`, per agent `reported`, `unique` (no other agent reported it), `post` and `withdrawn`; withdrawn findings only count as `withdrawn`.
+  `found_by` comes from each finding's `**Found by:**` line; older reviews' free-form marks (`Also found by: second reviewer`, `(Found by: second reviewer)`) map "second reviewer" to the discovery agent in `usage.json`, and an unmarked finding goes to the agent of the review phase.
+  `bin/findings-metadata --backfill-credits` rewrites `findings` and `credits` in every version.
+  The webapp shows the badges, a per-review tally, and a per-agent table on `/costs`.
 - `usage.json` - written by `bin/review-run` after the last phase and committed: route, claude version, per-phase model, tokens, cost and duration, and totals.
   The webapp shows the cost.
 - The review's phase output files (overview, design review, code review, validated findings, PR discussion cross-reference, summary, `patches/`, `tests/`, `discussion.txt`).

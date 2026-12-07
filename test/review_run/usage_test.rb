@@ -215,6 +215,18 @@ class UsageTest < Minitest::Test
     end
   end
 
+  def test_last_agent_and_review_agent_skip_triage
+    with_path do |path|
+      File.write(path, JSON.generate('phases' => [{ 'phase' => 'triage', 'agent' => 'claude', 'status' => 'ok' }]))
+      assert_nil new_usage(path).last_agent
+      assert_nil ReviewRun::Usage.review_agent(path)
+      File.write(path, JSON.generate('phases' => [{ 'phase' => 'a', 'agent' => 'codex', 'status' => 'ok' },
+                                                  { 'phase' => 'triage', 'agent' => 'claude', 'status' => 'ok' }]))
+      assert_equal 'codex', new_usage(path).last_agent
+      assert_equal 'codex', ReviewRun::Usage.review_agent(path)
+    end
+  end
+
   def test_last_agent_old_entry_defaults_to_claude
     with_path do |path|
       File.write(path, JSON.generate('phases' => [{ 'phase' => 'a', 'status' => 'ok' }]))
@@ -299,5 +311,21 @@ class UsageTest < Minitest::Test
       lines = File.readlines(log).map { |l| JSON.parse(l) }
       assert_equal %w[a b], lines.map { |l| l['phase'] }
     end
+  end
+
+  def test_agy_version_cost_and_pool
+    with_path do |path|
+      u = new_usage(path, agents: %w[claude agy])
+      u.set_version('agy', '1.5.20')
+      u.write
+      d = load_json(path)
+      assert_equal '1.5.20', d['agy_version']
+      assert_equal %w[claude agy], d['agents']
+      refute d.key?('codex_version')
+      assert_equal %w[claude agy], new_usage(path).to_h['agents']
+      assert_equal '1.5.20', new_usage(path).to_h['agy_version']
+    end
+    assert_nil ReviewRun::Usage.cost(nil, 'agy')
+    assert_equal 0.0, ReviewRun::Usage.cost(nil, 'claude')
   end
 end

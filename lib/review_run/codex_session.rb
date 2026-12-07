@@ -7,8 +7,9 @@ require_relative 'codex_stream'
 module ReviewRun
   # one `codex exec --json` run: prompt on stdin, raw stream appended to log, formatted to out
   class CodexSession
-    def initialize(codex_bin:, workspace_dir:, out:)
+    def initialize(codex_bin:, workspace_dir:, out:, env: {})
       @codex_bin = codex_bin
+      @env = Session::CHILD_ENV.merge(env)
       @workspace_dir = workspace_dir
       @out = out
     end
@@ -24,7 +25,7 @@ module ReviewRun
       status = nil
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       File.open(log, 'a') do |lf|
-        Open3.popen2e(Session::CHILD_ENV, *cmd, chdir: @workspace_dir, unsetenv_others: false) do |stdin, io, wait|
+        Open3.popen2e(@env, *cmd, chdir: @workspace_dir, unsetenv_others: false) do |stdin, io, wait|
           begin
             stdin.write(prompt)
           rescue Errno::EPIPE
@@ -42,11 +43,13 @@ module ReviewRun
         end
       end
       ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
-      [to_result(events, model, ms), status, nil]
+      result = to_result(events, model, ms)
+      result.effort = effort if result
+      [result, status, nil]
     end
 
     def version
-      out, = Open3.capture2e(Session::CHILD_ENV, @codex_bin, '--version', unsetenv_others: false)
+      out, = Open3.capture2e(@env, @codex_bin, '--version', unsetenv_others: false)
       out.split.last || 'unknown'
     rescue SystemCallError
       'unknown'

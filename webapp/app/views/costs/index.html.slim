@@ -8,6 +8,9 @@
     = link_to "all routes", list_url("route" => nil), class: params[:route].blank? ? "active" : nil
     - @routes.each do |r|
       = link_to r, list_url("route" => r), class: params[:route] == r ? "active" : nil
+  nav.filters
+    = link_to "reported cost", list_url("cost" => nil), class: @est ? nil : "active"
+    = link_to "API price estimate", list_url("cost" => "est"), class: @est ? "active" : nil
   table.reviews.costs
     thead
       tr
@@ -26,3 +29,24 @@
     tfoot
       = render "row", row: @stats.totals, label: "all days"
   p.skipped.dim = "#{pluralize(@stats.skipped, "review")} not counted (no cost data)"
+  - if @est
+    p.dim Reported cost where the agent gives one (claude), else tokens at API list prices (config/prices.yml); subscription runs do not pay these.
+  - else
+    p.dim Reported cost is claude only; codex and agy report none.
+  h2 Findings by agent
+  table.reviews.agents
+    thead
+      tr
+        th.day Agent
+        th Reviews
+        th Reported
+        th Unique
+        th Post
+        th Withdrawn
+    tbody
+      - @stats.agents.each do |a|
+        tr
+          td = a.agent
+          - [a.reviews, a.reported, a.unique, a.post, a.withdrawn].each do |n|
+            td.num = n
+  p.dim Reported, unique and post exclude findings withdrawn by validation; unique means no other agent reported it.

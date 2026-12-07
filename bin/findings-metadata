@@ -10,6 +10,7 @@
 #   findings-metadata --backfill                         # fill all missing, all projects
 #   findings-metadata --backfill-titles                  # fetch missing titles into existing files
 #   findings-metadata --backfill-counts                  # findings.json from 03-review-validated.md
+#   findings-metadata --backfill-credits                 # findings/credits in findings.json, every version
 
 require 'json'
 require 'yaml'
@@ -17,6 +18,7 @@ require 'time'
 require 'open3'
 require 'net/http'
 require 'cgi'
+require_relative '../lib/review_run/credits'
 
 class FindingsMetadata
   def initialize(base_dir:, now: nil, http: nil)
@@ -36,7 +38,9 @@ class FindingsMetadata
     vdir = File.join(project_dir, 'findings', topic, "v#{version}")
     return warn_skip("#{topic}: findings dir #{vdir} missing") unless Dir.exist?(vdir)
 
-    write_version_dir(vdir, project, topic, version.to_i, sources)
+    out = write_version_dir(vdir, project, topic, version.to_i, sources)
+    write_credits(vdir)
+    out
   end
 
   def backfill
@@ -89,6 +93,8 @@ class FindingsMetadata
   def backfill_counts
     count = 0
     Dir.glob(File.join(@base_dir, '*', 'findings', '*', 'v*', '03-review-validated.md')).sort.each do |md|
+      next if findings_format?(File.dirname(md))
+
       out = File.join(File.dirname(md), 'findings.json')
       next if File.exist?(out)
 
@@ -99,7 +105,144 @@ class FindingsMetadata
     count
   end
 
+  def backfill_credits
+    count = Dir.glob(File.join(@base_dir, '*', 'findings', '*', 'v*')).sort.count do |vdir|
+      File.basename(vdir).match?(/\Av\d+\z/) && write_credits(vdir)
+    end
+    puts "backfill-credits: wrote #{count} findings files"
+    count
+  end
+
   SEVERITIES = %w[BUG LIKELY_BUG SUSPICIOUS RISKY NITPICK TYPO].freeze
+  AGENTS = ReviewRun::Credits::AGENTS
+  SECTIONS = { /confirmed/i => 'confirmed', /trivial/i => 'trivial', /downgraded/i => 'downgraded',
+               /withdrawn/i => 'withdrawn' }.freeze
+  FOUND_BY_RE = /\s*\(Found by:\s*([^)]*)\)/i
+
+  # findings and per-agent credits from 03-review-validated.md, merged into findings.json;
+  # false when the version has no validated findings
+  def write_credits(vdir)
+    return false if findings_format?(vdir)
+
+    md = File.join(vdir, '03-review-validated.md')
+    return false unless File.file?(md)
+
+    text = File.read(md, encoding: 'UTF-8').scrub
+    review_agent, discovery, participants = agents_from_usage(File.join(vdir, 'usage.json'))
+    findings = credits_from_validated(text, review_agent: review_agent, discovery_agents: discovery)
+    out = File.join(vdir, 'findings.json')
+    data = File.exist?(out) ? read_json(out) : counts_from_validated(text)
+    data = counts_from_validated(text) unless data.is_a?(Hash) && !data.empty?
+    data['findings'] = findings
+    data['credits'] = ReviewRun::Credits.credits(findings, participants)
+    File.write(out, JSON.pretty_generate(data) + "\n")
+    true
+  end
+
+  # [review agent, discovery agents, agents with an ok session]; reviews without agents ran on claude
+  def agents_from_usage(path)
+    phases = read_json(path)['phases']
+    ok = (phases.is_a?(Array) ? phases : []).select do |p|
+      p.is_a?(Hash) && p['status'] == 'ok' && p['phase'] != 'triage'
+    end
+    agent = ->(p) { AGENTS.include?(p['agent']) ? p['agent'] : 'claude' }
+    disc, rest = ok.partition { |p| p['phase'].to_s.start_with?('discovery') }
+    review = rest.last ? agent.call(rest.last) : 'claude'
+    participants = AGENTS & (ok.map(&agent) + [review])
+    [review, AGENTS & disc.map(&agent), participants]
+  end
+
+  FINDING_HEADING_RE = /\A###\s+(?:Finding\b[^:.]{0,8}[:.]|\d+\.)\s*(.+)/
+  NONE_RE = /\A(?:none|no findings|n\/a)\b/i
+
+  # withdrawn findings: ### blocks, or a bullet list when the section has no blocks and does not open with "None"
+  def credits_from_validated(text, review_agent:, discovery_agents:)
+    findings = []
+    section = nil
+    cur = nil
+    blocks = none = started = false
+    text.each_line do |line|
+      line = line.chomp
+      if line.start_with?('## ')
+        section = SECTIONS.find { |re, _| line.match?(re) }&.last
+        cur = nil
+        blocks = none = started = false
+      elsif section.nil?
+        next
+      elsif line.start_with?('#')
+        m = line.match(FINDING_HEADING_RE)
+        cur = m && new_finding(m[1], section)
+        findings << cur if cur
+        blocks ||= !cur.nil?
+        started = true
+      elsif section == 'withdrawn' && !blocks && (m = line.match(/\A[-*]\s+(.+)/))
+        started = true
+        findings << withdrawn_item(m[1]) unless none || m[1].match?(NONE_RE)
+      elsif cur
+        finding_field(cur, line)
+      elsif !started && !line.strip.empty?
+        started = true
+        none = line.strip.sub(/\A[*_]+/, '').match?(NONE_RE)
+      end
+    end
+    findings.map { |f| finish_finding(f, review_agent, discovery_agents) }
+  end
+
+  private
+
+  def findings_format?(vdir) = File.directory?(File.join(vdir, 'findings'))
+
+  def new_finding(heading, section)
+    m = heading.match(FOUND_BY_RE)
+    { 'title' => heading.sub(FOUND_BY_RE, '').strip, 'section' => section, 'severity' => nil, 'post' => nil,
+      found: m && m[1], also: nil }
+  end
+
+  def withdrawn_item(item)
+    m = item.match(FOUND_BY_RE)
+    rest = item.sub(FOUND_BY_RE, '')
+    title = rest[/\A\*\*(.+?)\*\*/, 1] || rest.split(/:\s|\s--\s/, 2).first
+    { 'title' => title.to_s.strip.sub(/[.:]\z/, ''), 'section' => 'withdrawn', 'severity' => nil, 'post' => nil,
+      found: m && m[1], also: nil }
+  end
+
+  def finding_field(cur, line)
+    if (m = line.match(/\A\*\*(?:Validated )?Severity:\*\*\s*([A-Z_]+)\b/))
+      cur['severity'] ||= m[1] if SEVERITIES.include?(m[1])
+    elsif (m = line.match(/\A\*\*Post-worthiness:\*\*\s*(POST-MINOR|POST|FYI)\b/))
+      cur['post'] ||= m[1]
+    elsif (m = line.match(/\A\*\*Also found by:\*\*\s*(.+)/i))
+      cur[:also] = m[1]
+    elsif (m = line.match(/\A(?:\*\*)?Found by(?::\*\*|\*\*:|:)?\s*(.+)/i))
+      cur[:found] ||= m[1]
+    elsif line.match?(/\bFound by both\b/i)
+      cur[:found] ||= 'both'
+    end
+  end
+
+  def finish_finding(f, review_agent, discovery_agents)
+    named = agent_names(f[:found], discovery_agents, review_agent) if f[:found]
+    named = [review_agent] + discovery_agents if f[:found]&.match?(/\Aboth\b/i)
+    named = [review_agent] + agent_names(f[:also], discovery_agents, review_agent) if (named.nil? || named.empty?) && f[:also]
+    named = [review_agent] if named.nil? || named.empty?
+    f.reject { |k, _| k.is_a?(Symbol) }.merge('found_by' => AGENTS & named)
+  end
+
+  # agent names in free text; "second reviewer" and the like mean the one discovery agent
+  def agent_names(text, discovery_agents, review_agent)
+    text.to_s.split(/[,;\/]|\band\b/).flat_map do |part|
+      names = part.downcase.scan(/\b(claude|codex|agy)\b/).flatten
+      if names.empty? && part.match?(/second reviewer|other reviewer|discovery/i) && discovery_agents.size == 1
+        names = discovery_agents
+      elsif names.empty? && part.match?(/\b(?:us|we|our|own|primary)\b/i)
+        names = [review_agent]
+      end
+      names
+    end.uniq
+  end
+
+  public
+
 
   def counts_from_validated(text)
     severity = SEVERITIES.to_h { |s| [s, 0] }
@@ -125,7 +268,7 @@ class FindingsMetadata
 
   private
 
-  KEY_ORDER = %w[project topic version title source_url hackorum_url reviewed_at].freeze
+  KEY_ORDER = %w[project topic version title source_url hackorum_url head_commit base_commit reviewed_at].freeze
 
   def canonical(data)
     ordered = KEY_ORDER.each_with_object({}) { |k, h| h[k] = data[k] unless data[k].nil? }
@@ -170,6 +313,8 @@ class FindingsMetadata
       'title' => sources['title'] || title_for(vdir) || existing['title'],
       'source_url' => sources['source_url'] || existing['source_url'],
       'hackorum_url' => sources['hackorum_url'] || existing['hackorum_url'],
+      'head_commit' => sources['head_commit'] || existing['head_commit'],
+      'base_commit' => sources['base_commit'] || existing['base_commit'],
       'reviewed_at' => existing['reviewed_at'] || sources['reviewed_at'] || now_iso
     }.compact
     File.write(out, JSON.pretty_generate(data) + "\n")
@@ -185,7 +330,9 @@ class FindingsMetadata
       'version' => norm['version'],
       'title' => norm['title'],
       'source_url' => norm['source_url'] || hack['upstream_url'] || pr_url(config, topic),
-      'hackorum_url' => norm['hackorum_url'] || hack['hackorum_url']
+      'hackorum_url' => norm['hackorum_url'] || hack['hackorum_url'],
+      'head_commit' => norm['head_commit'],
+      'base_commit' => norm['base_commit']
     }
   end
 
@@ -239,7 +386,9 @@ end
 
 if __FILE__ == $0
   base_dir = File.expand_path(ENV['WORKSPACE_DIR'] || File.expand_path('../workspace', __dir__))
-  if ARGV.include?('--backfill')
+  if ARGV.include?('--backfill-credits')
+    FindingsMetadata.new(base_dir: base_dir).backfill_credits
+  elsif ARGV.include?('--backfill')
     FindingsMetadata.new(base_dir: base_dir).backfill
   elsif ARGV.include?('--backfill-titles')
     FindingsMetadata.new(base_dir: base_dir).backfill_titles
@@ -248,7 +397,8 @@ if __FILE__ == $0
   else
     idx = ARGV.index('--project')
     unless idx && ARGV[idx + 1] && ARGV[idx + 2]
-      abort 'usage: findings-metadata --project <project.yaml> <topic> | --backfill | --backfill-titles | --backfill-counts'
+      abort 'usage: findings-metadata --project <project.yaml> <topic> | --backfill | --backfill-titles | ' \
+            '--backfill-counts | --backfill-credits'
     end
     exit 1 unless FindingsMetadata.new(base_dir: base_dir).write_topic(ARGV[idx + 1], ARGV[idx + 2])
   end

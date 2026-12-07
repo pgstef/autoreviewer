@@ -60,4 +60,19 @@ class RenderHelperTest < ActionView::TestCase
                   { level: 1, id: "d-file-2", text: "bar.c" }],
                  diff_toc(text)
   end
+
+  test "found by line renders agent badges" do
+    html, = render_markdown("**Found by:** claude, codex\n\n### Finding: x (Found by: agy)\n")
+    assert_includes html, %(<span class="agent agent-claude">claude</span>)
+    assert_includes html, %(<span class="agent agent-codex">codex</span>)
+    assert_includes html, %(<span class="agent agent-agy">agy</span>)
+    assert_includes html, "Found by:"
+  end
+
+  test "found by unknown names left as text" do
+    html, = render_markdown("**Found by:** second reviewer\n\nclaude wrote this\n\n`(Found by: codex)`\n")
+    refute_includes html, %(class="agent)
+    assert_includes html, "second reviewer"
+    assert_includes html, "claude wrote this"
+  end
 end

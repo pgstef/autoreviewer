@@ -5,41 +5,46 @@ require 'time'
 module ReviewRun
   class Usage
     TOKEN_KEYS = %w[input output cache_read cache_write].freeze
+    # runner pre-pass, not a review agent
+    TRIAGE = 'triage'.freeze
 
     # HEAD before the first try of a discovery not done yet
     attr_accessor :discovery_base
     # version dir paths already dirty then, kept with the base
     attr_accessor :discovery_dirty
+    # discovery phase the base belongs to; nil in files from before several discoveries
+    attr_accessor :discovery_phase
 
     def self.append_log(log_path, entry)
       FileUtils.mkdir_p(File.dirname(log_path))
       File.open(log_path, 'a') { |f| f.puts(JSON.generate(entry)) }
     end
 
-    # no result: claude 0.0 as before, codex unknown
+    # no result: claude 0.0 as before, other agents unknown
     def self.cost(result, agent)
       return result.cost_usd if result
 
-      agent == 'codex' ? nil : 0.0
+      agent == 'claude' ? 0.0 : nil
     end
 
     def self.review_agent(path)
       phases = JSON.parse(File.read(path)).fetch('phases')
-      last = phases.reverse_each.find { |p| p.is_a?(Hash) && p['status'] == 'ok' }
+      last = phases.reverse_each.find { |p| p.is_a?(Hash) && p['status'] == 'ok' && p['phase'] != TRIAGE }
       last && (last['agent'] || 'claude')
     rescue JSON::ParserError, TypeError, NoMethodError, KeyError, SystemCallError
       nil
     end
 
-    def initialize(path:, route:, claude_version:, out: $stdout, agent_mode: nil)
+    def initialize(path:, route:, claude_version:, out: $stdout, agent_mode: nil, agents: nil)
       @path = path
       @route = route
-      @claude_version = claude_version
+      @versions = { 'claude' => claude_version }
       @agent_mode = agent_mode
-      @codex_version = nil
+      @agents = agents
       @degraded = false
       @discovery_base = nil
       @discovery_dirty = nil
+      @discovery_phase = nil
       @phases = load(out)
       @changed = false
     end
@@ -56,12 +61,18 @@ module ReviewRun
       record(entry(phase, nil, result, started_at, 'failed', agent).merge('reason' => reason))
     end
 
-    def skip(phase:, agent:, reason:, started_at:)
-      record(entry(phase, nil, nil, started_at, 'skipped', agent).merge('reason' => reason, 'cost_usd' => nil))
+    # result: the try that led to the skip (a refusal), kept for its tokens
+    def skip(phase:, agent:, reason:, started_at:, result: nil)
+      record(entry(phase, nil, result, started_at, 'skipped', agent).merge('reason' => reason,
+                                                                             'cost_usd' => result&.cost_usd))
+    end
+
+    def refuse(phase:, model:, result:, started_at:, agent:, reason:)
+      record(entry(phase, model, result, started_at, 'refused', agent).merge('reason' => reason))
     end
 
     def set_version(agent, version)
-      agent == 'codex' ? @codex_version = version : @claude_version = version
+      @versions[agent] = version
     end
 
     def degraded!
@@ -69,7 +80,7 @@ module ReviewRun
     end
 
     def last_agent(phase = nil)
-      e = @phases.reverse_each.find { |p| phase.nil? || p['phase'] == phase }
+      e = @phases.reverse_each.find { |p| phase.nil? ? p['phase'] != TRIAGE : p['phase'] == phase }
       e && (e['agent'] || 'claude')
     end
 
@@ -94,13 +105,15 @@ module ReviewRun
       h = {
         'schema' => 1,
         'route' => @route,
-        'claude_version' => @claude_version
+        'claude_version' => @versions['claude']
       }
-      h['codex_version'] = @codex_version if @codex_version
+      @versions.each { |a, v| h["#{a}_version"] = v if a != 'claude' && v }
       h['agent_mode'] = @agent_mode if @agent_mode
+      h['agents'] = @agents if @agents
       h['degraded'] = true if @degraded
       h['discovery_base'] = @discovery_base if @discovery_base
       h['discovery_dirty'] = @discovery_dirty if @discovery_base && @discovery_dirty&.any?
+      h['discovery_phase'] = @discovery_phase if @discovery_base && @discovery_phase
       h.merge(
         'phases' => @phases,
         'total' => {
@@ -121,10 +134,15 @@ module ReviewRun
       raise TypeError, 'phases is not a list of objects' unless phases.is_a?(Array) && phases.all?(Hash)
 
       @agent_mode ||= data['agent_mode']
-      @codex_version = data['codex_version']
+      @agents ||= data['agents'].grep(String) if data['agents'].is_a?(Array)
+      data.each do |k, v|
+        a = k.delete_suffix('_version')
+        @versions[a] ||= v if a != k && a != 'claude' && v.is_a?(String)
+      end
       @degraded = data['degraded'] == true
       @discovery_base = data['discovery_base'] if data['discovery_base'].is_a?(String)
       @discovery_dirty = data['discovery_dirty'].grep(String) if @discovery_base && data['discovery_dirty'].is_a?(Array)
+      @discovery_phase = data['discovery_phase'] if @discovery_base && data['discovery_phase'].is_a?(String)
       phases
     rescue JSON::ParserError, TypeError, NoMethodError, KeyError, SystemCallError => e
       out.puts "WARNING: #{@path} unreadable (#{e.message.lines.first&.strip}), starting fresh"
@@ -141,6 +159,7 @@ module ReviewRun
         'phase' => phase,
         'agent' => agent,
         'model' => model,
+        'effort' => result.respond_to?(:effort) ? result.effort : nil,
         'started_at' => started_at.iso8601,
         'duration_ms' => result&.duration_ms || 0,
         'num_turns' => result&.num_turns || 0,
@@ -149,7 +168,7 @@ module ReviewRun
         'status' => status,
         'tokens' => result&.tokens || TOKEN_KEYS.to_h { |k| [k, 0] },
         'models' => result&.models || {}
-      }
+      }.merge(result.respond_to?(:extra) ? result.extra : {})
     end
   end
 end

@@ -37,6 +37,19 @@ RUN npm install -g --no-fund --no-audit @anthropic-ai/claude-code \
 RUN npm install -g --no-fund --no-audit @openai/codex@0.171.0 \
  && npm cache clean --force
 
+# agy (Antigravity CLI), pinned: the runner's agy stream parser was built against 1.5.20 output.
+# Version and sha512 from https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
+# The CLI updates itself unless told not to.
+ARG AGY_BUILD=1.5.20-6722198040346624
+ARG AGY_SHA512=18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=1
+RUN curl -fsSL -o /tmp/agy.tgz \
+      "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_BUILD}/linux-x64/cli_linux_x64.tar.gz" \
+ && echo "${AGY_SHA512}  /tmp/agy.tgz" | sha512sum -c - \
+ && mkdir /tmp/agy && tar -xzf /tmp/agy.tgz -C /tmp/agy \
+ && install -m 0755 /tmp/agy/antigravity /usr/local/bin/agy \
+ && rm -rf /tmp/agy /tmp/agy.tgz
+
 # default git identity so 'git am' and findings commits never fail on a fresh
 # home volume. --system writes /etc/gitconfig, outside the mounted home dir, so
 # it survives. GIT_{AUTHOR,COMMITTER}_* env vars from .env override it.

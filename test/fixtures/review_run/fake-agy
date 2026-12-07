@@ -1,0 +1,123 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Test double for `agy --print= --input-format stream-json --output-format stream-json`.
+# Same plan/calls contract as fake-codex (FAKE_CLAUDE_PLAN, FAKE_CLAUDE_CALLS).
+# Prompt: one NDJSON line on stdin, {"event":"user","message":{"role":"user","content":...}}.
+# limit_times: the first N calls for the phase end with a quota ERROR result, exit 1.
+# fail_text: ERROR result with that text, exit 1; fail_agent: only that agent fails.
+# --print=/usage: prints FAKE_AGY_USAGE (file) and exits 0; unset or missing: exit 1.
+# conversations clean --yes ID..: appends the ids to FAKE_AGY_CLEANED.
+
+require 'json'
+require 'fileutils'
+require 'digest'
+
+Encoding.default_external = Encoding::UTF_8
+
+ENV_SEEN = %w[REVIEW_DONE_FILE REVIEW_RUN REVIEW_BIN CLAUDE_CODE_DISABLE_BACKGROUND_TASKS
+              AGY_CLI_DISABLE_AUTO_UPDATE].freeze
+LIMIT_TEXT = 'You have exhausted your quota on this model.'
+
+if ARGV.include?('--version')
+  puts '1.5.99'
+  exit 0
+end
+
+if ARGV.include?('--print=/usage')
+  path = ENV['FAKE_AGY_USAGE']
+  exit 1 unless path && File.exist?(path)
+  print File.read(path)
+  exit 0
+end
+
+if ARGV[0] == 'conversations' && ARGV[1] == 'clean'
+  ids = ARGV[2..].reject { |a| a.start_with?('-') }
+  File.open(ENV['FAKE_AGY_CLEANED'], 'a') { |f| ids.each { |i| f.puts(i) } } if ENV['FAKE_AGY_CLEANED']
+  exit 0
+end
+
+line = $stdin.gets
+prompt = JSON.parse(line).dig('message', 'content').to_s
+phase = prompt[/^Phase: (\S+)/, 1] || 'commits'
+outdir = prompt[/^Output directory: (.+)$/, 1]
+
+plan_file = ENV['FAKE_CLAUDE_PLAN']
+plan = plan_file && File.exist?(plan_file) ? JSON.parse(File.read(plan_file)) : {}
+step = { 'write' => [], 'commit' => true, 'exit' => 0, 'limit_times' => 0 }.merge(plan.fetch(phase, {}))
+
+calls_file = ENV['FAKE_CLAUDE_CALLS']
+prior = calls_file && File.exist?(calls_file) ? File.readlines(calls_file).map { |l| JSON.parse(l) } : []
+if calls_file
+  File.open(calls_file, 'a') do |f|
+    f.puts(JSON.generate('agent' => 'agy', 'phase' => phase, 'argv' => ARGV,
+                         'done_file_env' => ENV.key?('REVIEW_DONE_FILE'),
+                         'env' => ENV.slice(*ENV_SEEN), 'cwd' => Dir.pwd, 'outdir' => outdir,
+                         'prompt_sha' => Digest::SHA256.hexdigest(prompt), 'prompt_bytes' => prompt.bytesize,
+                         'replay_note' => prompt.include?('Replay of a past review:'),
+                         'note' => prompt.include?('independent discovery pass'),
+                         'discovery_note' => prompt.include?('Discovery pass:')))
+  end
+end
+
+$stdout.sync = true
+conv = "fake-#{phase}-#{prior.size}"
+usage = { 'input_tokens' => 40, 'output_tokens' => 20, 'thinking_tokens' => 5, 'cache_read_tokens' => 30,
+          'total_tokens' => 60 }
+zero = usage.transform_values { 0 }
+step_ev = ->(h) { puts JSON.generate('event' => 'step_update', 'step_update' => { 'conversation_id' => conv }.merge(h)) }
+
+puts JSON.generate('event' => 'init', 'conversation_id' => conv,
+                   'init' => { 'cwd' => Dir.pwd, 'tools' => %w[run_command], 'permission_mode' => 'always-proceed' })
+step_ev.call('step_index' => 0, 'state' => 'DONE', 'step_type' => 'user_input')
+
+def finish_error(conv, text, zero)
+  puts JSON.generate('event' => 'result',
+                     'result' => { 'conversation_id' => conv, 'status' => 'ERROR', 'response' => '', 'error' => text,
+                                   'duration_seconds' => 0, 'num_turns' => 0, 'usage' => zero,
+                                   'finished_reason' => 'error' })
+  warn "error: #{text}"
+  exit 1
+end
+
+limit_times = step['limit_agent'] && step['limit_agent'] != 'agy' ? 0 : step['limit_times']
+if prior.count { |c| c['agent'] == 'agy' && c['phase'] == phase } < limit_times
+  finish_error(conv, step['limit_text'] || LIMIT_TEXT, zero)
+end
+finish_error(conv, step['fail_text'], zero) if step['fail_text'] && [nil, 'agy'].include?(step['fail_agent'])
+
+extra = (step['files'] || {}).map do |path, body|
+  path = File.expand_path(path)
+  FileUtils.mkdir_p(File.dirname(path))
+  File.write(path, body)
+  path
+end
+if step['commit_files'] && !extra.empty?
+  system('git', 'add', '--', *extra, out: File::NULL, err: File::NULL) &&
+    system('git', 'commit', '-q', '-m', "fake #{phase} files", '--', *extra, out: File::NULL, err: File::NULL)
+end
+
+files = step['write'].map { |name| File.join(outdir.to_s, name) }
+files.each do |path|
+  FileUtils.mkdir_p(File.dirname(path))
+  File.write(path, "#{phase} output\n")
+end
+if step['commit'] && !files.empty?
+  system('git', 'add', '--', *files, out: File::NULL, err: File::NULL) &&
+    system('git', 'commit', '-q', '-m', "fake #{phase}", '--', *files, out: File::NULL, err: File::NULL)
+end
+
+tool = { 'name' => 'run_command', 'parameters' => { 'CommandLine' => "write #{files.first}" } }
+step_ev.call('step_index' => 1, 'state' => 'ACTIVE', 'step_type' => 'tool', 'tool_name' => 'run_command',
+             'tool_info' => tool)
+step_ev.call('step_index' => 1, 'state' => 'DONE', 'step_type' => 'tool', 'tool_name' => 'run_command',
+             'tool_info' => tool.merge('output' => 'Command exited with code 0.'))
+text = step['text'] || 'done'
+step_ev.call('step_index' => 2, 'state' => 'ACTIVE', 'step_type' => 'agent_response', 'text_delta' => text)
+step_ev.call('step_index' => 2, 'state' => 'DONE', 'step_type' => 'agent_response', 'text_delta' => "\n",
+             'usage' => usage)
+puts JSON.generate('event' => 'result',
+                   'result' => { 'conversation_id' => conv, 'status' => step['exit'].zero? ? 'SUCCESS' : 'ERROR',
+                                 'response' => "#{text}\n", 'duration_seconds' => 1.5, 'num_turns' => 1,
+                                 'usage' => usage })
+exit step['exit']

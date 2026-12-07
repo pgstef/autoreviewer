@@ -466,6 +466,7 @@ Write `$OUTDIR/03-review-validated.md`:
 **Severity:** [validated severity]
 **Post-worthiness:** POST | FYI -- [one-line justification]
 **Location:** `patch: path/to/file.c:123-145`
+**Found by:** [agents]
 
 **Description:**
 [Original description]
@@ -490,6 +491,7 @@ Write `$OUTDIR/03-review-validated.md`:
 **Severity:** [severity]
 **Post-worthiness:** POST | FYI -- [one-line justification]
 **Location:** `patch: path/to/file.c:123`
+**Found by:** [agents]
 
 [Brief description]
 
@@ -501,8 +503,11 @@ Write `$OUTDIR/03-review-validated.md`:
 
 ## Withdrawn Findings
 
-[Brief list: title + one-line reason why it was withdrawn]
+[One item per finding: `- **[title]** (Found by: [agents]): [one-line reason why it was withdrawn]`]
 ```
+
+`**Found by:**` names every agent that reported the finding, lowercase and comma-separated: the agent in the prompt header's `Agent:` line for findings from your own code review, and each discovery pass (its subdirectory name, e.g. `codex`) whose code review has it. A finding in both lists both. Without an `Agent:` line (a hand run) write `claude`.
+The runner builds the per-agent counts in `findings.json` from these lines.
 
 Commit: `git add $OUTDIR/ && git commit -m "review($ARGUMENTS): add validated findings"`
 
@@ -660,6 +665,8 @@ Include ONLY findings classified POST. FYI findings must not appear here.]
 - FYI: N
 ```
 
+Every finding the summary names (numbered items, `### N.` points) carries its `Found by` from `03-review-validated.md`: a `**Found by:** <agents>` line under a heading, or `(Found by: <agents>)` at the end of a list item's first line.
+
 Write `$OUTDIR/findings.json` with counts of the surviving findings in `03-review-validated.md` (Confirmed, Downgraded and Trivial; Withdrawn findings only go to `withdrawn`), by validated severity, and by post-worthiness:
 
 ```json
@@ -673,6 +680,7 @@ Write `$OUTDIR/findings.json` with counts of the surviving findings in `03-revie
 
 Every key must be present with an integer value, 0 when there is nothing to count.
 The counts must match the Statistics section above.
+Do not add `findings` or `credits` keys: the runner adds them from `03-review-validated.md`.
 
 Refresh the committed metadata so the title reflects the overview: `../bin/findings-metadata --project <PROJECT>/project.yaml $ARGUMENTS`
 

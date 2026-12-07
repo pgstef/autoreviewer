@@ -1,5 +1,6 @@
 module ReviewRun
-  Context = Struct.new(:project, :topic, :version, :outdir, :prev_dir, :index, :total, :replay, :note, keyword_init: true)
+  Context = Struct.new(:project, :topic, :version, :outdir, :prev_dir, :index, :total, :replay, :note, :agent,
+                       keyword_init: true)
 
   module Prompt
     FRONTMATTER = /\A---[ \t]*\n.*?^---[ \t]*\n/m
@@ -11,11 +12,31 @@ module ReviewRun
                      'findings.json or a reply draft. Do not read or write anything in the version directory outside the ' \
                      'output directory above; another reviewer works there independently.'
 
-    def self.primary_note(dir)
-      "An independent discovery pass by another reviewer wrote `#{dir}/01-design-review.md` and `#{dir}/02-code-review.md`. " \
-        "Do not read anything under `#{dir}/` until your own code review is written. Then, before validation: add each code " \
-        'finding from that pass that is not already in your code review as a candidate, marked `Found by: second reviewer`, ' \
-        "and validate all candidates the same way. Weigh its design concerns in your summary. Do not modify files under `#{dir}/`."
+    DISCOVERY_NOTE_V2 = 'Discovery pass: other reviewers share the output directory with you. Before anything else read ' \
+                        '`rerun.json` and every existing `findings/F*.md` in it. Run only the setup, scope and code review steps ' \
+                        'of the instructions below, then stop. File only new findings: new `findings/F<n>.md` files and ' \
+                        'their `tests/F<n>.sh` or `tests/F<n>/`. Never modify or delete existing files. Do not write the ' \
+                        'overview, design review, checks, assessment, summary or reply draft.'
+
+    def self.primary_note_v2(agents)
+      return nil if agents.empty?
+
+      names = agents.map { |a| "`#{a}`" }.join(' and ')
+      "#{names} already ran a discovery pass and filed findings in `findings/`. Their findings arrive verified; " \
+        'look for issues they did not file. You may withdraw one of their findings only with a test or trace you ' \
+        'executed. Fill `list` and `post` for all findings, theirs included.'
+    end
+
+    def self.primary_note(dirs)
+      files = dirs.map { |d| "`#{d}/01-design-review.md` and `#{d}/02-code-review.md`" }.join('; ')
+      under = dirs.map { |d| "`#{d}/`" }.join(' or ')
+      names = dirs.map { |d| "`#{File.basename(d)}`" }.join(', ')
+      "Other reviewers each ran an independent discovery pass and wrote #{files}. " \
+        "Do not read anything under #{under} until your own code review is written. Then, before validation: add each " \
+        'code finding from those passes that is not already in your code review as a candidate, and validate all ' \
+        "candidates the same way. In each finding's `**Found by:**` line name the agent of each pass that reported it " \
+        "(#{names}), and yours as well when your own code review has it too. Weigh their design concerns in your " \
+        "summary. Do not modify files under #{under}."
     end
 
     def self.render(manifest:, phase:, ctx:)
@@ -51,6 +72,7 @@ module ReviewRun
         Do not start background agents or background tasks; wait for every subagent to finish before you end.
         All paths are relative to the workspace root (the current directory).
       H
+      h = h.sub(/^Phase: /) { "Agent: #{ctx.agent}\nPhase: " } if ctx.agent
       h = "#{h}#{REPLAY_NOTE}\n" if ctx.replay
       h = "#{h}\n#{ctx.note}\n" if ctx.note
       h

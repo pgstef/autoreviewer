@@ -65,6 +65,10 @@ class PgBuild
     @build_args = @config.fetch('build_args', [])
     @test_args = @config.fetch('test_args', [])
     @test_command = @config.fetch('test_command', 'check')
+    # Per-test limit (meson: scales PG's 1000s test timeout; make: TAP tests only)
+    # and wall limit for the whole test step. null disables.
+    @test_timeout = @config.fetch('test_timeout', 300)
+    @test_wall_timeout = @config.fetch('test_wall_timeout', 1800)
     @jobs = @config.fetch('jobs', nil) || detect_nproc
 
     @build_base = File.join(@project_dir, 'builds', @source, @config_name)
@@ -90,27 +94,25 @@ class PgBuild
     puts "Build dir:    #{@build_dir}"
     puts ""
 
-    setup_ok = send("#{@build_system}_setup")
-    @status['setup'] = setup_ok ? 'success' : 'failed'
+    @status['setup'] = send("#{@build_system}_setup").to_s
+    setup_ok = @status['setup'] == 'success'
 
     if setup_ok
-      build_ok = send("#{@build_system}_build")
-      @status['build'] = build_ok ? 'success' : 'failed'
+      @status['build'] = send("#{@build_system}_build").to_s
+      build_ok = @status['build'] == 'success'
     else
       @status['build'] = 'skipped'
       build_ok = false
     end
 
     if build_ok && @install
-      install_ok = send("#{@build_system}_install")
-      @status['install'] = install_ok ? 'success' : 'failed'
+      @status['install'] = send("#{@build_system}_install").to_s
     else
       @status['install'] = 'skipped'
     end
 
     if build_ok && @run_tests
-      test_ok = send("#{@build_system}_test")
-      @status['test'] = test_ok ? 'success' : 'failed'
+      @status['test'] = send("#{@build_system}_test").to_s
     else
       @status['test'] = 'skipped'
     end
@@ -136,32 +138,80 @@ class PgBuild
 
   def run_step(name, cmd, opts = {})
     cwd = opts[:cwd] || @build_dir
+    timeout = opts[:timeout]
     log_path = File.join(@log_dir, "#{name}.log")
 
     print "#{name}... "
 
-    log_file = File.open(log_path, 'w')
-    log_file.sync = true
-    success = false
-
-    begin
-      Open3.popen2e(*cmd, chdir: cwd) do |_stdin, stdout_err, wait_thr|
-        stdout_err.each_line do |line|
-          log_file.write(line)
+    result = :failed
+    File.open(log_path, 'w') do |log_file|
+      log_file.sync = true
+      Open3.popen2e(opts[:env] || {}, *cmd, chdir: cwd, pgroup: true) do |_stdin, stdout_err, wait_thr|
+        reader = Thread.new do
+          stdout_err.each_line { |line| log_file.write(line) }
+        rescue IOError
+          nil
         end
-        success = wait_thr.value.success?
+        begin
+          if wait_thr.join(timeout)
+            result = wait_thr.value.success? ? :success : :failed
+          else
+            result = :timeout
+            log_file.puts "pg-build: #{name} exceeded #{timeout}s wall time, killed"
+          end
+        ensure
+          kill_group(wait_thr) if wait_thr.alive?
+        end
+        reader.join(10)
       end
-    ensure
-      log_file.close
     end
 
-    if success
-      puts "OK"
-    else
-      puts "FAILED (see logs/#{name}.log)"
+    case result
+    when :success then puts "OK"
+    when :timeout then puts "TIMEOUT after #{timeout}s (see logs/#{name}.log)"
+    else puts "FAILED (see logs/#{name}.log)"
     end
 
-    success
+    result
+  end
+
+  # TERM the step's process group, KILL what is left after a grace period.
+  def kill_group(wait_thr)
+    pgid = wait_thr.pid
+    Process.kill('TERM', -pgid)
+    wait_thr.join(30)
+    Process.kill('KILL', -pgid)
+    wait_thr.join
+  rescue Errno::ESRCH
+    nil
+  end
+
+  # make has no per-test timeout: arm alarm() in every TAP test script via
+  # PERL5OPT. exit runs END blocks, so PostgreSQL::Test::Cluster stops nodes.
+  def tap_timeout_env
+    return {} unless @test_timeout
+
+    dir = File.join(@build_base, 'perl')
+    FileUtils.mkdir_p(dir)
+    File.write(File.join(dir, 'PgBuildTestTimeout.pm'), <<~'PERL')
+      package PgBuildTestTimeout;
+      my $t = $ENV{PG_BUILD_TEST_TIMEOUT};
+      if ($t && $0 =~ m{(?:^|/)t/[^/]+\.pl\z}) {
+        $SIG{ALRM} = sub {
+          my $msg = "pg-build: test exceeded ${t}s, killed";
+          if (Test::Builder->can('new')) { Test::Builder->new->diag($msg) }
+          else { print STDERR "# $msg\n" }
+          exit 1;
+        };
+        alarm $t;
+      }
+      1;
+    PERL
+    {
+      'PG_BUILD_TEST_TIMEOUT' => @test_timeout.to_s,
+      'PERL5LIB' => [dir, ENV['PERL5LIB']].reject { |v| v.nil? || v.empty? }.join(':'),
+      'PERL5OPT' => [ENV['PERL5OPT'], '-MPgBuildTestTimeout'].reject { |v| v.nil? || v.empty? }.join(' ')
+    }
   end
 
   def detect_nproc
@@ -224,8 +274,10 @@ class PgBuild
   end
 
   def meson_test
-    cmd = ['meson', 'test', '-C', @build_dir, '--print-errorlogs'] + @test_args
-    run_step('test', cmd, cwd: @project_dir)
+    cmd = ['meson', 'test', '-C', @build_dir, '--print-errorlogs']
+    cmd += ['--timeout-multiplier', (@test_timeout / 1000.0).to_s] if @test_timeout
+    cmd += @test_args
+    run_step('test', cmd, cwd: @project_dir, timeout: @test_wall_timeout)
   end
 
   def autoconf_setup
@@ -245,7 +297,7 @@ class PgBuild
 
   def autoconf_test
     cmd = ['make', @test_command, '-j', @jobs.to_s]
-    run_step('test', cmd)
+    run_step('test', cmd, timeout: @test_wall_timeout, env: tap_timeout_env)
   end
 
   def print_summary
@@ -257,6 +309,7 @@ class PgBuild
       status_text = case @status[key]
       when 'success' then 'OK'
       when 'failed' then "FAILED (see #{File.basename(@project_dir)}/builds/#{@source}/#{@config_name}/logs/#{key}.log)"
+      when 'timeout' then "TIMEOUT (see #{File.basename(@project_dir)}/builds/#{@source}/#{@config_name}/logs/#{key}.log)"
       when 'skipped' then 'SKIPPED'
       end
       puts "#{(label + ':').ljust(9)} #{status_text}"

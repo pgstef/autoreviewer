@@ -1346,6 +1346,24 @@ class ReviewPollHackorumTest < Minitest::Test
     end
   end
 
+  def test_waiting_head_counts_as_queued
+    run_queue_case(['pg t10', 'pg t1'], "0\ncurrent 1\n", [ev(branch(1, 10, 2))]) do |_poller, log|
+      assert_empty log
+    end
+  end
+
+  def test_current_line_is_in_flight
+    run_queue_case(['pg t1', 'pg t10'], "0\ncurrent 1\n", [ev(branch(1, 10, 2))]) do |_poller, log|
+      assert_equal [['pg', 't10']], log
+    end
+  end
+
+  def test_done_line_past_offset_not_queued
+    run_queue_case(['pg t1', 'pg t10', 'pg t2'], "0\ndone 1\ncurrent 0\n", [ev(branch(1, 10, 2))]) do |_poller, log|
+      assert_equal [['pg', 't10']], log
+    end
+  end
+
   def test_queue_without_processed_file_treats_line_zero_as_in_flight
     with_poller do |poller, proj|
       seeded(poller)

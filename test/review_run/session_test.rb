@@ -8,7 +8,7 @@ require_relative '../../lib/review_run/session'
 
 class SessionTest < Minitest::Test
   FAKE = File.expand_path('../fixtures/review_run/fake-claude', __dir__)
-  ENV_KEYS = %w[FAKE_CLAUDE_PLAN FAKE_CLAUDE_CALLS REVIEW_DONE_FILE].freeze
+  ENV_KEYS = %w[FAKE_CLAUDE_PLAN FAKE_CLAUDE_CALLS REVIEW_DONE_FILE REVIEW_BIN].freeze
   PROMPT = "Phase: a\nOutput directory: out\n\nDo a\n".freeze
 
   def setup
@@ -71,6 +71,21 @@ class SessionTest < Minitest::Test
     assert_equal File.realpath(@dir), File.realpath(c['cwd'])
     assert_equal false, c['done_file_env']
     assert_equal({ 'REVIEW_RUN' => '1', 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS' => '1' }, c['env'])
+  end
+
+  def test_extra_env_reaches_child
+    s = ReviewRun::Session.new(claude_bin: FAKE, workspace_dir: @dir, out: @out, env: { 'REVIEW_BIN' => '/x/bin' })
+    s.run(PROMPT, model: 'opus', effort: nil, log: @log)
+    assert_equal '/x/bin', calls.first['env']['REVIEW_BIN']
+    assert_equal '1', calls.first['env']['REVIEW_RUN']
+  end
+
+  def test_tools_flag
+    session.run(PROMPT, model: 'haiku', effort: nil, log: @log, tools: '')
+    argv = calls.first['argv']
+    assert_equal '', argv[argv.index('--tools') + 1]
+    run_a
+    refute_includes calls.last['argv'], '--tools'
   end
 
   def test_no_model_or_effort_flags_when_nil

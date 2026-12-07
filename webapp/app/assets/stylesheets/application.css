@@ -14,6 +14,7 @@ html:not([data-theme="dark"]) {
   --sev-bug: #b0301f; --sev-bug-row: #f8e3dd;
   --sev-likely: #b8661a; --sev-likely-row: #f8ecd9;
   --sev-other: #6d665a;
+  --agent-claude: #a34a24; --agent-codex: #2f6f8f; --agent-agy: #58703a;
 }
 html[data-theme="dark"] {
   color-scheme: dark;
@@ -30,6 +31,7 @@ html[data-theme="dark"] {
   --sev-bug: #f08c7d; --sev-bug-row: #3a2420;
   --sev-likely: #e8a868; --sev-likely-row: #362a1c;
   --sev-other: #a29a89;
+  --agent-claude: #e08b5e; --agent-codex: #86b5d0; --agent-agy: #a4b978;
 }
 :root {
   --font-ui: "Segoe UI", system-ui, sans-serif;
@@ -94,6 +96,8 @@ table.costs th, table.costs td.num { text-align: right; font-variant-numeric: ta
 table.costs th.day { text-align: left; }
 table.costs .grp { border-left: 2px solid var(--border); }
 table.costs tfoot td { font-weight: 600; border-top: 2px solid var(--border); }
+table.agents th, table.agents td.num { text-align: right; font-variant-numeric: tabular-nums; }
+table.agents th.day { text-align: left; }
 p.skipped { margin-top: .8rem; font-size: .85rem; }
 .sev { display: inline-block; padding: 0 .4rem; border-radius: 99px; font-weight: 600;
        border: 1px solid currentColor; color: var(--sev-other); }
@@ -213,3 +217,13 @@ pre.highlight { font-family: var(--font-mono); font-size: .82rem; line-height: 1
 .highlight .gh, .highlight .gu { font-weight: 700; }
 .highlight .gi { background: var(--add-bg); }
 .highlight .gd { background: var(--del-bg); }
+
+/* ---------- agent badges ---------- */
+.agent { display: inline-block; padding: 0 .4em; margin: 0 .1em; border-radius: 3px;
+         font: 600 .75em var(--font-ui); color: var(--bg); background: var(--text-dim); vertical-align: .1em; }
+.agent-claude { background: var(--agent-claude); }
+.agent-codex { background: var(--agent-codex); }
+.agent-agy { background: var(--agent-agy); }
+.side details.credits li.finding { padding: .1rem var(--pad); font-size: .8rem; }
+.side details.credits li.finding.withdrawn { text-decoration: line-through; color: var(--text-dim); }
+

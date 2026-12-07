@@ -31,15 +31,44 @@
           - if usage["route"]
             li = "route #{usage["route"]}"
           - if usage["agent_mode"]
-            li = "agents #{usage["agent_mode"]}"
+            - pool = Array(usage["agents"]).grep(String)
+            li = "agents #{usage["agent_mode"]}#{pool.any? ? " (#{pool.join(", ")})" : ""}"
           - if usage["degraded"]
-            li = "degraded: one agent"
+            - skipped = Array(usage["phases"]).grep(Hash).select { |ph| ph["status"] == "skipped" }.map { |ph| ph["phase"] }.uniq
+            li = skipped.any? ? "degraded: #{skipped.join(", ")} skipped" : "degraded"
+          - phases = Array(usage["phases"]).grep(Hash)
           - if total["cost_usd"].is_a?(Numeric)
             li = "total #{format("$%.2f", total["cost_usd"])}"
+          - est = UsageEstimate.total(usage)
+          - if est && !(total["cost_usd"].is_a?(Numeric) && (est - total["cost_usd"]).abs < 0.005)
+            li.est title="claude reported, others at API list prices" = "API estimate ~#{format("$%.2f", est)}"
           - if total["tokens"].is_a?(Hash)
-            li = "#{number_with_delimiter(total["tokens"].values.grep(Integer).sum)} tokens"
-          - Array(usage["phases"]).grep(Hash).each do |ph|
-            li.phase = "#{ph["phase"]} #{ph["agent"].is_a?(String) ? "#{ph["agent"]} " : ""}#{ph["model"] || "-"} #{ph["cost_usd"].is_a?(Numeric) ? format("$%.2f", ph["cost_usd"]) : "-"} #{ph["status"]}"
+            - reasoning = phases.filter_map { |ph| phase_reasoning(ph) }.sum
+            li.tokens = "#{number_with_delimiter(total["tokens"].values.grep(Integer).sum)} tokens: #{token_split(total["tokens"], reasoning)}"
+          - phases.each do |ph|
+            - q = ph["quota"].is_a?(Hash) ? ph["quota"] : {}
+            - q5 = [q.dig("before", "five_hour"), q.dig("after", "five_hour")]
+            - quota = q5.all?(Numeric) ? " 5h #{q5.map { |x| format("%g", (x * 100).round(1)) }.join("->")}%" : ""
+            - effort = ph["effort"].is_a?(String) ? " #{ph["effort"]}" : ""
+            li.phase
+              = "#{ph["phase"]} #{ph["agent"].is_a?(String) ? "#{ph["agent"]} " : ""}#{ph["model"] || "-"}#{effort} #{phase_money(ph)} #{ph["status"]}#{quota}"
+              - if ph["tokens"].is_a?(Hash) && UsageEstimate.tokens(ph["tokens"]).values.sum > 0
+                br
+                span.dim.tokens = token_split(ph["tokens"], phase_reasoning(ph))
+    - credits = @version.credits
+    - if credits.any?
+      details.credits[open data-key="credits"]
+        summary Found by
+        ul
+          li = "found by: " + credits.map { |a, c| "#{a} #{c["reported"].to_i}" }.join(" · ")
+          - uniq = credits.select { |_, c| c["unique"].to_i > 0 }
+          - if uniq.any?
+            li = "unique: " + uniq.map { |a, c| "#{a} #{c["unique"].to_i}" }.join(" · ")
+          - @version.credited_findings.each do |f|
+            li.finding class=f["section"]
+              - Array(f["found_by"]).grep(String).each do |a|
+                span class="agent agent-#{a}" = a
+              = " #{f["title"]}"
     details.versions[open data-key="versions"]
       summary Versions
       ul
