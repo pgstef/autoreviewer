@@ -29,6 +29,11 @@ project_dir = File.dirname(project_yaml)
 source = config['source']
 abort "ERROR: project.yaml has no 'source' (owner/repo) for git-PR ingestion" unless source
 
+# A br-<owner>__<branch> topic is a fork branch with no PR yet.
+if topic_arg.start_with?('br-')
+  exec(File.join(__dir__, 'github-branch'), '--project', project_yaml, topic_arg)
+end
+
 pr = topic_arg.sub(/\Apr/, '')
 abort "ERROR: topic must be pr<number>, got #{topic_arg.inspect}" unless pr.match?(/\A\d+\z/)
 canonical = "pr#{pr}"

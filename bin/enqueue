@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require 'fileutils'
+require_relative '../lib/branch_topic'
 
 def env_or(name, default)
   v = ENV[name].to_s
@@ -25,6 +26,7 @@ if ARGV.empty?
   puts "  enqueue postgres t49610  -> postgres t49610"
   puts "  enqueue pg_tde 123       -> pg_tde pr123  (if topic_prefix: pr)"
   puts "  enqueue [project] commits <from>..<to> -> commit review batch"
+  puts "  enqueue pg_tde alice:fix/leak -> pg_tde br-alice__fix-leak  (a fork branch with no PR yet)"
   exit 1
 end
 
@@ -66,11 +68,13 @@ end
 
 require 'yaml'
 prefix = 't'
+source = nil
 yaml = File.join(projects_dir, project, 'project.yaml')
 if File.exist?(yaml)
   begin
     cfg = YAML.safe_load_file(yaml)
     prefix = cfg['topic_prefix'] if cfg && cfg['topic_prefix']
+    source = cfg['source'] if cfg
   rescue StandardError => e
     puts "WARNING: could not parse #{yaml}: #{e.message}"
   end
@@ -81,7 +85,15 @@ topic_re = /\A(?:#{allowed_prefixes.join('|')})[\w.-]+\z/
 
 args.each do |raw|
   topic = raw.match?(/\A\d+\z/) ? "#{prefix}#{raw}" : raw
-  unless topic.match?(topic_re)
+  # <owner>:<branch> is a fork branch of a GitHub project, reviewed before a PR exists.
+  if raw.include?(':')
+    unless source
+      puts "ERROR: '#{raw}': project '#{project}' has no 'source' (owner/repo) to find the fork of"
+      exit 1
+    end
+    topic = BranchTopic.from_spec(raw) || raw
+  end
+  unless topic.match?(topic_re) || (source && BranchTopic.parse(topic))
     puts "ERROR: '#{raw}' is not a valid topic"
     exit 1
   end
