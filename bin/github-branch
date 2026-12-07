@@ -1,0 +1,141 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#
+# GitHub fork-branch ingestion: review a branch before a PR exists.
+# Usage: github-branch --project <project.yaml> br-<owner>__<branch>
+#
+# Not set as a project's ingestion hook: bin/github-pr hands every br-* topic
+# over, so a github-pr project reviews PRs and branches alike. Enqueue with
+# `enqueue <project> <owner>:<branch>` (see lib/branch_topic.rb for the topic).
+#
+# Populates <name>/review/<topic>/ the way bin/github-pr does: a worktree
+# checked out at the branch head, a discussion.txt (there is no PR discussion
+# yet, so it holds the commit messages) and a normalized metadata.json.
+# The branch is fetched from https://github.com/<owner>/<repo>, <repo> being the
+# repo name of the project's `source`. The review base is the project's
+# base_branch.
+
+require 'yaml'
+require 'json'
+require 'optparse'
+require 'fileutils'
+require 'open3'
+require_relative '../lib/branch_topic'
+
+# A missing or private fork must fail, not wait for credentials in the queue.
+ENV['GIT_TERMINAL_PROMPT'] = '0'
+
+def git(dir, *args)
+  out, status = Open3.capture2('git', '-C', dir, *args)
+  abort "ERROR: git #{args.join(' ')} failed" unless status.success?
+  out.strip
+end
+
+project_yaml = nil
+OptionParser.new do |o|
+  o.on('--project PATH', 'Path to project.yaml') { |v| project_yaml = v }
+end.order!(ARGV)
+
+abort 'ERROR: --project <project.yaml> is required' unless project_yaml
+topic = ARGV.shift
+abort 'ERROR: topic argument is required (e.g. br-<owner>__<branch>)' unless topic
+
+owner, slug = BranchTopic.parse(topic)
+abort "ERROR: topic must be br-<owner>__<branch>, got #{topic.inspect}" unless owner
+
+project_yaml = File.expand_path(project_yaml)
+config = YAML.safe_load_file(project_yaml)
+project_dir = File.dirname(project_yaml)
+
+source = config['source']
+abort "ERROR: project.yaml has no 'source' (owner/repo) for branch ingestion" unless source
+base = config['base_branch']
+abort "ERROR: project.yaml has no 'base_branch' to review the branch against" unless base
+
+repo = source.split('/', 2).last
+fork = "https://github.com/#{owner}/#{repo}.git"
+
+master = File.join(project_dir, 'master')
+unless File.directory?(master)
+  # Same bootstrap as bin/github-pr: master/ is gitignored.
+  remote = "https://github.com/#{source}.git"
+  puts "github-branch: master checkout missing, cloning #{remote} -> #{master}"
+  FileUtils.mkdir_p(File.dirname(master))
+  system('git', 'clone', remote, master) ||
+    abort("ERROR: could not clone #{remote} into #{master}")
+end
+
+puts "github-branch: listing branches of #{owner}/#{repo}"
+listing, status = Open3.capture2('git', 'ls-remote', '--heads', fork)
+abort "ERROR: could not list branches of #{fork} (no such fork, or it is private)" unless status.success?
+branches = listing.lines.filter_map { |l| l.split("\t", 2).last.to_s.strip[%r{\Arefs/heads/(.+)\z}, 1] }
+found = BranchTopic.candidates(slug, branches)
+abort "ERROR: #{owner}/#{repo} has no branch matching #{slug.inspect} (is it pushed?)" if found.empty?
+abort "ERROR: #{slug.inspect} is ambiguous in #{owner}/#{repo}: #{found.join(', ')}" if found.size > 1
+branch = found.first
+
+puts "github-branch: fetching refs (base=#{base}, branch=#{owner}:#{branch})"
+system('git', '-C', master, 'fetch', 'origin', base) || abort('ERROR: fetch base failed')
+system('git', '-C', master, 'fetch', '--no-tags', fork, "refs/heads/#{branch}") ||
+  abort('ERROR: fetch branch head failed')
+head = git(master, 'rev-parse', 'FETCH_HEAD')
+
+base_ref = "origin/#{base}"
+base_ref = base unless system('git', '-C', master, 'rev-parse', '--verify', '--quiet', "#{base_ref}^{commit}",
+                              out: File::NULL)
+unless system('git', '-C', master, 'merge-base', base_ref, head, out: File::NULL)
+  abort "ERROR: #{owner}:#{branch} shares no history with #{base}"
+end
+count = git(master, 'rev-list', '--count', "#{base_ref}..#{head}").to_i
+abort "ERROR: #{owner}:#{branch} has no commit that is not in #{base}: nothing to review" if count.zero?
+
+review_dir = File.join(project_dir, 'review', topic)
+if File.directory?(review_dir)
+  system('git', '-C', review_dir, 'checkout', '--detach', head) ||
+    abort('ERROR: could not checkout branch head in existing worktree')
+  system('git', '-C', review_dir, 'reset', '--hard', head)
+else
+  FileUtils.mkdir_p(File.dirname(review_dir))
+  system('git', '-C', master, 'worktree', 'add', '--detach', review_dir, head) ||
+    abort('ERROR: could not create review worktree')
+end
+
+# No colon after "owner" when the fork keeps the upstream repo name.
+url = "https://github.com/#{source}/compare/#{base}...#{owner}:#{branch}"
+title = count == 1 ? git(master, 'log', '-1', '--format=%s', head) : "#{owner}:#{branch}"
+
+# Same sections as a PR discussion, so the review prompts find what they expect.
+def section(title) = "\n\n===== #{title} =====\n\n"
+none = "(none: no pull request yet)\n"
+disc = +""
+disc << "Branch #{owner}:#{branch}: #{title}\n"
+disc << "Author: #{owner}\n"
+disc << "URL: #{url}\nBase: #{base}\nHead: #{head}\n"
+disc << section('DESCRIPTION')
+disc << "(no pull request yet: this branch is reviewed before one is opened, so there is no description\n"
+disc << "and no discussion. The commit messages below are the author's only statement of intent.)\n"
+disc << section("COMMITS (#{count}, oldest first)")
+disc << git(master, 'log', '--reverse', '--format=--- %h %an (%aI) ---%n%B', "#{base_ref}..#{head}") << "\n"
+disc << section('ISSUE COMMENTS') << none
+disc << section('REVIEWS') << none
+disc << section('REVIEW THREAD COMMENTS') << none
+File.write(File.join(review_dir, 'discussion.txt'), disc)
+
+# version = max existing findings/<topic>/v* + 1
+existing = Dir.glob(File.join(project_dir, 'findings', topic, 'v*'))
+              .map { |p| p[/v(\d+)\z/, 1]&.to_i }.compact
+version = (existing.max || 0) + 1
+
+metadata = {
+  'project'      => config['name'],
+  'topic'        => topic,
+  'version'      => version,
+  'title'        => title,
+  'source_url'   => url,
+  'base_branch'  => base,
+  'branch_owner' => owner,
+  'branch'       => branch,
+  'head_sha'     => head,
+}
+File.write(File.join(review_dir, 'metadata.json'), JSON.pretty_generate(metadata) + "\n")
+puts "github-branch: wrote #{File.join(review_dir, 'metadata.json')} (version #{version}, base #{base}, #{count} commits)"

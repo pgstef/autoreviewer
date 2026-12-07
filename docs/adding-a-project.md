@@ -233,6 +233,31 @@ It:
 
 Requires `gh` authenticated (`gh auth login` or `GH_TOKEN`).
 
+### Reviewing a fork branch before a PR exists
+
+A git-PR project also reviews a branch of any fork of its `source`, with the same command, phases and build configs:
+
+```bash
+task enqueue -- pg_tde alice:fix/leak
+```
+
+`<owner>:<branch>` is the branch `fix/leak` of `https://github.com/alice/<repo>`, `<repo>` being the repo name of the project's `source` (a fork that was renamed is not found).
+It is queued as topic `br-<owner>__<branch>`, with every character of the branch name outside `[A-Za-z0-9._-]` replaced by `-`: here `br-alice__fix-leak`.
+That topic names `review/`, `builds/` and `findings/` directories like a `pr<N>` topic does, and can be enqueued as is to review the branch again.
+
+`bin/github-pr` hands every `br-*` topic to `bin/github-branch`, so `ingestion.hook` stays `github-pr`.
+It:
+- lists the fork's branches and takes the one whose name maps to the topic (it fails when none or several do, e.g. `fix/leak` and `fix-leak`),
+- fetches the project's `base_branch` and the branch head into `master/` (no `gh`, no token: the fork must be public and the branch pushed),
+- fails when the branch has no commit that is not in `base_branch`,
+- creates `review/<topic>/` as a detached worktree at the branch head,
+- writes `review/<topic>/discussion.txt`: there is no PR discussion, so it holds the commit messages and says so,
+- writes normalized `metadata.json` (`project, topic, version, title, source_url, base_branch, branch_owner, branch, head_sha`); `source_url` is the GitHub compare page, `title` the commit subject for a single commit, else `<owner>:<branch>`.
+
+The review base is always the project's `base_branch`, as there is no PR to say otherwise.
+The poller does not watch branches: enqueue again after a push.
+Once the PR is opened it is a separate `pr<N>` topic; the two are not linked.
+
 ### Command template and drift check
 
 The per-project review commands under `workspace/.claude/commands/<name>/review-patch.md` are hand-maintained copies of `workspace/.claude/commands/_git-pr/review-patch.md`.
