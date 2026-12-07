@@ -21,6 +21,10 @@ build:
     - debug-meson
     - debug-autoconf
 
+# ~1.6G build per topic, many topics a day: keep 2 days, not REVIEW_PRUNE_DAYS.
+prune:
+  days: 2
+
 # Per-project review command, invoked as /<command> <topic>.
 review:
   command: postgres:review-patch

@@ -42,10 +42,12 @@ class IndexerTest < ActiveSupport::TestCase
       v2 = ReviewVersion.find_by!(project: "alpha", topic: "t1", version: 2)
       assert_in_delta 1.234, v2.cost_usd
       assert_equal 1010, v2.total_tokens
+      assert_in_delta 1.234, v2.est_cost_usd
       assert_equal "single", v2.route
       v1 = ReviewVersion.find_by!(project: "alpha", topic: "t1", version: 1)
       assert_nil v1.cost_usd
       assert_nil v1.total_tokens
+      assert_nil v1.est_cost_usd
       assert_nil v1.route
       refute Document.exists?(relpath: "usage.json")
 
@@ -54,6 +56,17 @@ class IndexerTest < ActiveSupport::TestCase
       v2.reload
       assert_nil v2.cost_usd
       assert_nil v2.route
+      assert_nil v2.est_cost_usd
+
+      usage = { "phases" => [{ "agent" => "agy", "model" => "gemini-4-neon", "cost_usd" => nil,
+                               "tokens" => { "input" => 10**6, "output" => 0, "cache_read" => 0, "cache_write" => 0 } },
+                             { "agent" => "claude", "model" => "opus", "cost_usd" => 2.0 }],
+                "total" => { "cost_usd" => 2.0 } }
+      ReviewsFixture.commit_change(dir, "alpha/findings/t1/v2/usage.json", JSON.generate(usage))
+      Indexer.new(root: root).run
+      v2.reload
+      assert_in_delta 2.0, v2.cost_usd
+      assert_in_delta 5.0, v2.est_cost_usd
     end
   end
 
@@ -100,6 +113,20 @@ class IndexerTest < ActiveSupport::TestCase
       Indexer.new(root: root).run
       refute ReviewVersion.exists?(project: "alpha", topic: "t1", version: 3)
       assert_empty Document.search("zanzibar")
+    end
+  end
+
+  test "agent credits from findings json" do
+    with_reviews_root do |root, dir|
+      Indexer.new(root: root).run
+      v2 = ReviewVersion.find_by!(project: "alpha", topic: "t1", version: 2)
+      cols = %i[agent reported unique_count post_count withdrawn_count]
+      assert_equal [["agy", 0, 0, 0, 0], ["claude", 1, 0, 1, 0], ["codex", 2, 1, 1, 1]],
+                   v2.agent_credits.order(:agent).pluck(*cols)
+      ReviewsFixture.commit_change(dir, "alpha/findings/t1/v2/findings.json",
+                                   '{"credits": {"agy": {"reported": 3}, "bogus": {"reported": 1}, "codex": "x"}}')
+      Indexer.new(root: root).run
+      assert_equal [["agy", 3, 0, 0, 0]], v2.reload.agent_credits.pluck(*cols)
     end
   end
 end

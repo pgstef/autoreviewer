@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Headless review: one agent session (`claude -p` or `codex exec`) per phase of the project's route.
+# Headless review: one agent session (`claude -p`, `codex exec` or `agy --print`) per phase of the project's route.
 #   review-run [--done-file PATH] [--route NAME] [--render PHASE] [--replay] [--agent NAME] <project> <topic>
 #   review-run [--done-file PATH] --commits <project> <from>..<to>
 
@@ -42,6 +42,7 @@ begin
     state_dir: File.expand_path(env_or('STATE_DIR', File.join(base_dir, 'state'))),
     claude_bin: env_or('CLAUDE_BIN', 'claude'),
     codex_bin: env_or('CODEX_BIN', 'codex'),
+    agy_bin: env_or('AGY_BIN', 'agy'),
     agent: opts[:agent],
     replay: opts[:replay] || false
   )

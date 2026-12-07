@@ -88,4 +88,9 @@ class PauseTest < Minitest::Test
     @pause.clear
     refute @pause.active?(@now)
   end
+
+  def test_paths_per_agent
+    assert_equal %w[paused paused-codex paused-agy],
+                 %w[claude codex agy].map { |a| File.basename(ReviewRun::Pause.for(@dir, a).path) }
+  end
 end

@@ -17,7 +17,7 @@ require 'fileutils'
 
 Encoding.default_external = Encoding::UTF_8
 
-ENV_SEEN = %w[REVIEW_DONE_FILE REVIEW_RUN CLAUDE_CODE_DISABLE_BACKGROUND_TASKS].freeze
+ENV_SEEN = %w[REVIEW_DONE_FILE REVIEW_RUN REVIEW_BIN CLAUDE_CODE_DISABLE_BACKGROUND_TASKS].freeze
 LIMIT_TEXT = "You've hit your 5-hour limit \u00b7 resets 3pm (Europe/Budapest)"
 
 if ARGV.include?('--version')

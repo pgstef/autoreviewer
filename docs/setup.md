@@ -49,7 +49,11 @@ task login
 
 Runs `claude /login` inside the container, interactively.
 For projects using codex, also run `task codex-login` (device code login, stored in the same volume).
-Set `review.agent` in a project only after `task build` and `task codex-login`.
+For projects using agy (any `all` or `alternate` project without an `agents` list that leaves it out), run `task agy-login`: it starts `agy --print=/usage` in the container, which prints a Google sign-in URL; open it in your browser, paste the code back, and it prints the quota when done.
+If that does not prompt, run `agy` in `task shell` and log in there.
+agy keeps its login under `~/.gemini/` in the same volume.
+The queue's preflight counts agy as logged in when `~/.gemini/antigravity-cli/antigravity-oauth-token` exists (the login without a keyring), else when `agy --print=/usage` succeeds.
+Add codex or agy to a project only after `task build` and its login.
 Auth is stored in the `home` docker volume (`/home/reviewer`), so it survives image rebuilds and `task down` / `task up` cycles.
 
 Changing `UID` in `.env` after your first `task build` means the container user's home directory changes ownership expectations; if login stops working after a uid change, remove the `home` volume and log in again.
@@ -67,6 +71,16 @@ The workspace trust dialog ("do you trust the files in this folder?") does not a
 `ANTHROPIC_API_KEY` must not be set in the queue's environment.
 With the key set, `claude -p` bills the API key instead of your subscription.
 The runner prints `WARNING: ANTHROPIC_API_KEY is set; claude -p will bill the API key` at the start of a run, and keeps going.
+`OPENAI_API_KEY`/`CODEX_API_KEY` (codex) and `GEMINI_API_KEY` (agy) get the same kind of warning when the review can use that agent.
+
+### agy
+
+The image pins the agy version (`AGY_BUILD`, `AGY_SHA512` in the Dockerfile) and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1`; agy otherwise updates itself in the background.
+To move to a newer build, take `version`, `url` and `sha512` from the manifest URL noted in the Dockerfile, check the stream format still parses, and rebuild.
+Reviews run it as `agy --print= --input-format stream-json --output-format stream-json --dangerously-skip-permissions --disable-slash-commands`, the prompt as one JSON message on stdin.
+It reads the workspace `AGENTS.md`.
+Each run leaves a saved conversation under `~/.gemini/` (half a megabyte or more); the runner deletes it, with its subagents, after a successful phase, and keeps the ones of failed phases.
+Antigravity's FAQ says headless `agy -p` "is intended for direct scripting and CI workflows"; its terms forbid other software using agy's own login (copying its token elsewhere).
 
 ## GitHub token for PR ingestion
 
@@ -156,9 +170,12 @@ only put html there that you wrote or read.
 
 ## Review runner
 
+Before the build, the queue sizes the topic's diff against its base (insertions + deletions) and skips topics above `review.max_changed_lines` (default 5000, `0` turns it off) with a `FAIL-<topic>` window.
+`task enqueue -- --force <project> <topic>` queues a topic that is reviewed regardless of its size.
+
 The queue starts each review as `bin/review-run --done-file <signal> <project> <topic>` in its tmux window.
 Commit reviews run as `bin/review-run --done-file <signal> --commits <project> <from>..<to>`.
-The runner runs one headless `claude -p` session per phase of the project's route (see [adding-a-project.md](adding-a-project.md#review-phases)), with `--dangerously-skip-permissions` and `AskUserQuestion` disallowed.
+The runner runs one headless agent session per phase of the project's route (`claude -p` unless `review.agent` says otherwise) (see [adding-a-project.md](adding-a-project.md#review-phases)), with `--dangerously-skip-permissions` and `AskUserQuestion` disallowed.
 It touches the done file when it ends, success or failure, so the window closes the same way as before.
 The done file is new for every launch (`state/signals/<window>-<time>-<pid>-<n>.done`), and the auto-close watcher kills the tmux window by the id it got at creation, not by name.
 A watcher left over from an older run of the same topic therefore never closes a newer review's window.
@@ -166,7 +183,7 @@ Phase sessions do not get `REVIEW_DONE_FILE`, so the workspace Stop hook does no
 They get `REVIEW_RUN=1` instead, the marker workspace hooks use to tell a review session (`REVIEW_DONE_FILE` or `REVIEW_RUN` set) from an interactive one: the example `PermissionRequest` hook allows only when one of them is set.
 They also get `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so a phase cannot leave background work behind.
 
-`CLAUDE_BIN` sets the claude binary the runner calls (default `claude`).
+`CLAUDE_BIN`, `CODEX_BIN` and `AGY_BIN` set the binaries the runner calls (default `claude`, `codex`, `agy`).
 `WORKSPACE_DIR` and `STATE_DIR` override the workspace and state paths, as for the queue.
 
 Each phase output is committed in the workspace, and `usage.json` is committed after the last phase.
@@ -177,19 +194,29 @@ A failed phase stops the review, prints `FAILED: <reason>`, and opens a tmux win
 - `state/logs/<project>-<topic>-v<N>/<NN>-<phase>.jsonl` - the raw stream-json output of each phase session, appended on every run.
   Commit reviews log to `state/logs/<project>-commits-<from>-<to>/commits.jsonl`.
   `bin/review-prune` removes log dirs untouched for `REVIEW_PRUNE_DAYS` days (see [Pruning](#pruning-old-builds-and-worktrees)).
-- `state/usage.log` - one JSON line per finished or limit-interrupted phase: time, project, topic, version, route, phase, agent, model, status (`ok`, `failed`, `limit`), cost and tokens.
-- `<project>/findings/<topic>/vNN/usage.json` - committed with the findings: route, claude version, per-phase tokens, cost and duration, and totals.
+- `state/usage.log` - one JSON line per finished or limit-interrupted phase: time, project, topic, version, route, phase, agent, model, effort, status (`ok`, `failed`, `limit`), cost, tokens and `reasoning_tokens`.
+- `<project>/findings/<topic>/vNN/usage.json` - committed with the findings: route, agent versions, per-phase agent, model, effort, tokens, cost and duration, and totals.
+  Tokens are `input` (uncached), `cache_read`, `cache_write` and `output` for every agent; codex counts cached tokens in its input, the runner moves them to `cache_read`.
+  Effort is what the runner passed to the agent, nil when none (and absent in reviews from before 2026-12-03).
+  codex and agy report no cost.
+  codex and agy phases have `reasoning_tokens` (older agy phases `thinking_tokens`), part of `output`, not added to the sums.
+  agy phases also have `quota`: the remaining fraction of its five-hour and weekly windows before and after the phase, from `agy --print=/usage`; reviews running at the same time share the windows, so the difference is an estimate.
+  agy reports tokens of the main conversation only; the runner adds those of its direct subagents from their transcripts.
   Runs cut short by the usage limit are in it too, with status `limit`, so the totals are the full cost of the review.
   A re-run that runs no phase leaves `usage.json` as it is, and creates none.
-  The webapp shows the cost on the review, and per-day totals (first review vs re-review, by project and route) on `/costs`.
+  The webapp shows the cost and token split on the review page, and per-day totals (first review vs re-review, by project and route) on `/costs`; the review lists show no cost.
+  For codex and agy it estimates cost from tokens at API list prices (`webapp/config/prices.yml`, longest model prefix wins, `cache_write` priced as input when missing); `/costs` switches between reported cost (claude only) and that estimate.
+  The agents run on subscriptions, so the estimate is a comparison figure, not a bill.
 
 ### Usage limit pause
 
 When a phase hits an agent's usage limit, the runner writes that agent's pause file (the reset time plus a two minute margin, and the window that set it), waits, and runs the phase again.
-The files are `state/paused` for claude and `state/paused-codex` for codex.
+The files are `state/paused` for claude, `state/paused-codex` for codex and `state/paused-agy` for agy.
 A claude run counts as a limit hit when the stream had a `rate_limit_event` with status `rejected` and the run did not end cleanly, or when it ended with an error result reading `You've hit your ... limit`.
 The reset time is the event's `resetsAt`; without one it is parsed from the message (`resets 3pm`, `resets Nov 24, 3pm`, as local time), and when that fails too the runner waits an hour.
 A codex run counts as a limit hit when it failed with an error containing `usage limit` (not a context window one); the reset is parsed from `try again at <time>` or `try again in <N> minutes|hours|days` (any case), and without one the runner waits an hour.
+A team workspace that ran `out of credits` is a limit hit too; its message has no reset time, so the runner pauses codex for 24 hours (a long limit).
+An agy run counts as a limit hit when its result is an error mentioning `RESOURCE_EXHAUSTED`, `exhausted your quota`, `quota exceeded` or `429`; the reset is the latest reset of an exhausted window in `/usage` after the run, the minimum wait when no window is exhausted (a rate or capacity error), and an hour when the quota cannot be read.
 It always waits at least five minutes.
 It gives up after 5 retries and fails the review.
 A pause is short when the reset is within 12 hours (the 5-hour window), and long when it is further out (the weekly limit).
@@ -200,16 +227,16 @@ Before starting a topic the queue holds it only when no agent can serve it, by t
 
 | mode | held when |
 |---|---|
-| `claude` | claude paused |
-| `codex` | codex paused |
-| `alternate` | both paused |
-| `both` | either agent short-paused, or both long-paused |
+| `claude` / `codex` / `agy` | that agent paused |
+| `alternate` | every agent of `agents` paused |
+| `all` / `both` | an agent of `agents` short-paused, or all of them long-paused |
 
-Commit batches always need claude.
-The queue stays in order, so a held topic blocks the ones behind it.
-It prints `holding <entry>: <agent> paused until ... (usage limit)` once per pause and polls every 30 seconds.
+Commit batches run once on one agent: `all` / `both` count as `alternate` over `agents`.
+A held entry keeps its place: the queue starts the first entry behind it that can run, and goes back to the held one once its pause ends.
+It prints `holding <entry>: <agent> paused until ... (usage limit)` once per entry and pause, and polls every 30 seconds while something is held.
+`state/queue.processed` tracks this: first line is the count of leading entries done, then `done <i> ...` for entries finished out of order, and `current <i>` (or `-`) for the one under review.
 If the project config is invalid the queue does not hold the topic; the runner reports the error.
-To lift a pause by hand, delete `state/paused` or `state/paused-codex`.
+To lift a pause by hand, delete `state/paused`, `state/paused-codex` or `state/paused-agy`.
 
 ### Resume
 
@@ -277,11 +304,55 @@ Replays spend subscription tokens like a review, plus a dollar or two per compar
 `replay/` is gitignored and not indexed by the webapp.
 To delete a run, `rm -rf replay/<project>/<topic>/<run>`; if the replay was killed, also run `git -C workspace/<project>/master worktree prune`.
 
+### Findings format
+
+A route with `format: 2` (`findings` in the postgres phases.yaml) keeps each finding as `vN/findings/F<n>.md`, with a YAML header (`post`: POST, POST-MINOR or FYI; `state`; history) and a body.
+Findings are numbered once and keep their number across versions.
+
+Before the session the runner carries the findings of the previous version into the new version dir, adds a history entry for the new version, and reruns each finding's reproducer on the patched build.
+Findings without a result on master get a master run too.
+Results go to `rerun.json` in the version dir.
+A finding whose header does not parse is copied as is, its script not run, with a `bad header` note in `rerun.json`.
+The pre-pass is committed before any agent runs, and is skipped on resume once `rerun.json` exists.
+The session then re-checks the carried findings against `rerun.json` and adds new ones.
+
+On a later version of a topic the runner also triages the change before any agent runs (`review.triage: false` turns it off).
+A claude haiku call compares the old and new commit series and sets `class` to `identical`, `cosmetic`, `minor`, `major` or `redesign`; a series whose commits are all identical (`git range-diff`) is `identical` without a call.
+`identical` skips the agents: the review is the previous one carried over.
+The result is `triage.json` in the version dir (`class`, `reason`, `changed_files`, `commits`, `model`, `fallback`), committed with the carry and reused on resume; the call is recorded in `usage.json` as phase `triage`.
+For `cosmetic`, `minor` and `major` the prompt's Scope step skips the design review and reviews only the changed code; `redesign` is a full review.
+Without a previous reviewed version, or when triage fails (`fallback` says why), the review is a full one.
+
+A reproducer is `tests/F<n>.sh`, executable bash, run without an agent:
+
+- exit 0 bug absent, 1 bug present, 2 could not run or not applicable;
+- it gets `PGBIN`, `WORKDIR` (empty, removed afterwards) and `PGPORT`, and does its own initdb and cleanup;
+- it must exit 2 when what it tests no longer exists;
+- it is killed after `review.repro_timeout` seconds (default 300), which counts as 2;
+- the last output line is `RESULT: OK|BUG|SKIP <reason>`.
+
+`bin/findings-build` writes `findings.json` and `05-summary.md` from the finding files, `assessment.md` and the checks; it does not read `rerun.json`, repro results come from each finding's `history`.
+The session calls it as `"$REVIEW_BIN/findings-build"`; the runner exports `REVIEW_BIN` (the `bin/` of the autoreviewer checkout) to every session.
+By hand, set it yourself.
+
+To switch postgres, set `review.route: findings` in `postgres/project.yaml`.
+To check it first, replay reviewed topics and compare them with the original reviews:
+
+```
+bin/review-replay postgres <topic> <vN> findings
+bin/review-compare <run dir> <reference dir>
+```
+
+The compare prompt reads the postable points of a `findings/` review from `05-summary.md` and the finding files.
+`review.agent: all` works on `findings` as on `single`.
+
 ## Pruning old builds and worktrees
 
 Builds and review worktrees pile up: a postgres topic is a few GB, so a few months of reviews fill a disk.
 `bin/review-prune` removes `<name>/builds/<topic>/` and `<name>/review/<topic>/` for every topic untouched for `REVIEW_PRUNE_DAYS` days (default 7, `0` disables).
 A topic's age is the newest mtime across its build dir, its `status.yaml` files and its review worktree, so a re-review restarts the clock.
+`prune.days` in a project's `project.yaml` overrides `REVIEW_PRUNE_DAYS` for that project (fractions work, `0` disables); the example postgres project uses 2, since each topic builds to ~1.6G.
+`--days` overrides both, for every project.
 It never touches `builds/master`, builds named after a `branches/` checkout (the stable-branch installs other projects build against), a topic whose review tmux window is still open, or a topic a replay is running on (it has a worktree under `replay/`).
 Findings are untouched: they live in `findings/` and are committed.
 It also removes runner log dirs under `state/logs/` whose newest file is older than the same cutoff; it finds the state dir like the queue does (`STATE_DIR`, default `state/`).

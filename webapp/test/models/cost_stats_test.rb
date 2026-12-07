@@ -52,6 +52,14 @@ class CostStatsTest < ActiveSupport::TestCase
     assert_equal 1, s.skipped
   end
 
+  test "estimate column" do
+    ReviewVersion.where(project: "a", topic: "t1").update_all(est_cost_usd: 10.0)
+    s = CostStats.new(ReviewVersion.all, column: "est_cost_usd")
+    assert_equal [2, 20.0], [s.totals.all.count, s.totals.all.total]
+    assert_equal 5, s.skipped
+    assert_raises(ArgumentError) { CostStats.new(ReviewVersion.all, column: "title") }
+  end
+
   test "empty scope" do
     s = CostStats.new(ReviewVersion.none)
     assert_empty s.days

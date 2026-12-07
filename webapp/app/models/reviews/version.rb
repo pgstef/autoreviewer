@@ -28,6 +28,18 @@ module Reviews
       end
     end
 
+    # {agent => {"reported", "unique", "post", "withdrawn"}} for known agents, NAMES order
+    def credits
+      c = finding_counts["credits"]
+      return {} unless c.is_a?(Hash)
+
+      AgentCredit::AGENTS.filter_map { |a| [a, c[a]] if c[a].is_a?(Hash) }.to_h
+    end
+
+    def credited_findings
+      Array(finding_counts["findings"]).select { |f| f.is_a?(Hash) && f["title"].is_a?(String) }
+    end
+
     def usage
       @usage ||= begin
         data = JSON.parse(File.read(File.join(dir, "usage.json")))

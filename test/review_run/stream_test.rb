@@ -127,4 +127,9 @@ class StreamTest < Minitest::Test
     line = fmt(rl_event('status' => 'rejected', 'resetsAt' => 1_800_000_000, 'rateLimitType' => 'five_hour'))
     assert_match(/\A== rate limit rejected \(five_hour\), resets \d{4}-\d\d-\d\d \d\d:\d\d\z/, line)
   end
+
+  def test_claude_never_refused
+    refute result('This content was flagged for possible cybersecurity risk.').refused?
+  end
 end
+

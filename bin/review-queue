@@ -9,12 +9,15 @@ require 'yaml'
 require_relative '../lib/review_run/findings_dir'
 require_relative '../lib/review_run/pause'
 require_relative '../lib/review_run/agents'
+require_relative '../lib/review_run/queue_state'
 
 $stdout.sync = true
 
 class ReviewQueue
   GRACE_SECONDS = 120
   PAUSE_POLL_SECONDS = 30
+  AGY_CHECK_TIMEOUT = 60
+  DEFAULT_MAX_CHANGED_LINES = 5000
 
   def initialize
     @base_dir = File.expand_path('..', __dir__)
@@ -26,7 +29,7 @@ class ReviewQueue
     @dry_run = !ENV['REVIEW_QUEUE_DRYRUN'].to_s.empty?
     @running = true
     @pauses = ReviewRun::Agents::NAMES.to_h { |a| [a, ReviewRun::Pause.for(@state_dir, a)] }
-    @held_key = nil
+    @held_keys = {}
     @launches = 0
   end
 
@@ -46,23 +49,32 @@ class ReviewQueue
     prune_old
 
     while @running
-      topic_id = next_topic
-      if topic_id && held?(topic_id)
-        sleep PAUSE_POLL_SECONDS
-        next
-      end
-
-      if topic_id
+      idx, line, held_any = next_topic
+      if idx
+        queue_state.start(idx) unless @dry_run
         begin
-          process_topic(topic_id)
+          process_topic(line)
         rescue StandardError => e
           puts "[#{timestamp}] WARNING: topic failed: #{e.message}"
         end
-        mark_processed unless @dry_run
+        queue_state.finish(idx) unless @dry_run
       else
-        sleep 3
+        sleep(held_any ? PAUSE_POLL_SECONDS : 3)
       end
     end
+  end
+
+  # first pending line no pause holds: [idx, line, held_any]; held lines keep their place
+  def next_topic(now = Time.now)
+    pending = queue_state.pending
+    @held_keys.select! { |l, _| pending.any? { |_, pl| pl == l } }
+    held_any = false
+    pending.each do |idx, line|
+      return [idx, line, held_any] unless held?(line, now)
+
+      held_any = true
+    end
+    [nil, nil, held_any]
   end
 
   def pause_states(now = Time.now)
@@ -72,18 +84,17 @@ class ReviewQueue
   # true when no agent can serve the line now; prints once per distinct (line, until)
   def held?(line, now = Time.now)
     states = pause_states(now)
-    mode = line_mode(line)
-    if mode && ReviewRun::Agents.held?(mode, states)
-      agent, t = @pauses.select { |a, _| states[a] != :none && (mode == a || !@pauses.key?(mode)) }.map { |a, p| [a, p.until_time] }
-                        .select { |_, u| u }.min_by { |_, u| u }
+    agents = line_agents(line)
+    if agents && ReviewRun::Agents.held?(agents.mode, agents.pool, states)
+      agent, t = agents.pool.select { |a| states[a] != :none }.map { |a| [a, @pauses[a].until_time] }
+                       .select { |_, u| u }.min_by { |_, u| u }
       if agent
-        key = [line, t]
-        puts "[#{timestamp}] holding #{line}: #{agent} paused until #{t.strftime('%Y-%m-%d %H:%M:%S')} (usage limit)" unless key == @held_key
-        @held_key = key
+        puts "[#{timestamp}] holding #{line}: #{agent} paused until #{t.strftime('%Y-%m-%d %H:%M:%S')} (usage limit)" unless @held_keys[line] == t
+        @held_keys[line] = t
         return true
       end
     end
-    @held_key = nil
+    @held_keys.delete(line)
     false
   end
 
@@ -112,14 +123,14 @@ class ReviewQueue
     end
   end
 
-  def line_mode(line)
+  def line_agents(line)
     project, kind, = parse_entry(line)
     return nil if kind == :invalid
-    return 'claude' if kind == :commits
-
     config, = load_project(project)
+    return ReviewRun::Agents::Config.single_run(config) if kind == :commits
+
     review = (config || {})['review'] || {}
-    ReviewRun::Agents::Config.from_project(config, route: (review['route'] || 'full').to_s).mode
+    ReviewRun::Agents::Config.from_project(config, route: (review['route'] || 'full').to_s)
   rescue StandardError
     nil
   end
@@ -218,32 +229,14 @@ class ReviewQueue
     return unless File.executable?(script)
 
     out, status = Open3.capture2e(script)
-    out.each_line { |l| puts "[#{timestamp}] #{l}" unless l.include?('nothing older') }
+    out.each_line { |l| puts "[#{timestamp}] #{l}" unless l.include?('nothing to prune') }
     puts "[#{timestamp}] WARNING: review-prune failed" unless status.success?
   rescue => e
     puts "[#{timestamp}] WARNING: could not run review-prune: #{e.message}"
   end
 
-  def next_topic
-    return nil unless File.exist?(@queue_file)
-
-    lines = File.readlines(@queue_file, chomp: true).reject(&:empty?)
-    offset = read_offset
-
-    return nil if offset >= lines.size
-
-    lines[offset]
-  end
-
-  def mark_processed
-    offset = read_offset + 1
-    File.write(@processed_file, offset.to_s)
-  end
-
-  def read_offset
-    return 0 unless File.exist?(@processed_file)
-
-    File.read(@processed_file).strip.to_i
+  def queue_state
+    ReviewRun::QueueState.new(@queue_file, @processed_file)
   end
 
   def timestamp
@@ -279,6 +272,8 @@ class ReviewQueue
       notify_failure(topic, "ingestion hook failed")
       return
     end
+
+    return if too_big?(line, project, topic, config, project_dir)
 
     prune_old
     configs.each do |cfg|
@@ -334,6 +329,68 @@ class ReviewQueue
     )
 
     puts "[#{timestamp}] Failure notification created in tmux window '#{window_name}'"
+  end
+
+  def too_big?(line, project, topic, config, project_dir)
+    return false if forced?(line)
+
+    limit = size_limit(config)
+    return false if limit.zero?
+
+    n = changed_lines(File.join(project_dir, 'review', topic), config['base_branch'])
+    if n.nil?
+      puts "[#{timestamp}] WARNING: could not size #{topic}, not skipping"
+      return false
+    end
+    return false if n <= limit
+
+    puts "[#{timestamp}] skipped #{project} #{topic}: #{n} changed lines > limit #{limit}"
+    notify_failure(topic, "skipped: #{n} changed lines > limit #{limit}")
+    true
+  end
+
+  def size_limit(config)
+    v = (config || {}).dig('review', 'max_changed_lines')
+    return DEFAULT_MAX_CHANGED_LINES if v.nil?
+
+    n = v.is_a?(String) ? Integer(v, 10) : Integer(v)
+    raise ArgumentError if n.negative?
+
+    n
+  rescue ArgumentError, TypeError
+    puts "[#{timestamp}] WARNING: bad review.max_changed_lines #{v.inspect}, using #{DEFAULT_MAX_CHANGED_LINES}"
+    DEFAULT_MAX_CHANGED_LINES
+  end
+
+  def forced?(line)
+    line.split[2] == 'force'
+  end
+
+  # insertions + deletions against base_commit, else merge-base with base_branch; nil if unknown
+  def changed_lines(review_dir, base_branch)
+    return nil unless File.directory?(review_dir)
+
+    meta = begin
+      JSON.parse(File.read(File.join(review_dir, 'metadata.json')))
+    rescue StandardError
+      {}
+    end
+    meta = {} unless meta.is_a?(Hash)
+    base = meta['base_commit']&.to_s
+    unless base
+      branch = meta['base_branch'] || base_branch
+      return nil unless branch
+
+      base = ["origin/#{branch}", branch.to_s].lazy.filter_map do |ref|
+        out, st = Open3.capture2e('git', '-C', review_dir, 'merge-base', ref, 'HEAD')
+        out if st.success?
+      end.first
+      return nil unless base
+    end
+    out, st = Open3.capture2e('git', '-C', review_dir, 'diff', '--shortstat', "#{base.strip}..HEAD")
+    return nil unless st.success?
+
+    out[/(\d+) insertion/, 1].to_i + out[/(\d+) deletion/, 1].to_i
   end
 
   def prepare_findings_dir(project_dir, topic)
@@ -412,15 +469,39 @@ class ReviewQueue
     SH
   end
 
-  def codex_projects?
-    Dir.glob(File.join(@workspace_dir, '*', 'project.yaml')).any? do |f|
-      next false if File.basename(File.dirname(f)).start_with?('_')
+  # agents some project can run on; projects with a bad review config count for none
+  def agents_in_use
+    Dir.glob(File.join(@workspace_dir, '*', 'project.yaml')).flat_map do |f|
+      next [] if File.basename(File.dirname(f)).start_with?('_')
 
-      agent = ((YAML.safe_load_file(f) || {})['review'] || {})['agent']
-      (ReviewRun::Agents::MODES - ['claude']).include?(agent.to_s)
+      ReviewRun::Agents::Config.from_project(YAML.safe_load_file(f), route: nil).pool
     rescue StandardError
-      false
+      []
+    end.uniq
+  end
+
+  # token file: the login without a keyring (no D-Bus in the container); else ask agy, which needs the network
+  def agy_ok?
+    bin = env_or('AGY_BIN', 'agy')
+    installed = bin.include?('/') ? File.executable?(bin) : system("command -v #{Shellwords.escape(bin)} > /dev/null 2>&1")
+    return false unless installed
+    return true if File.exist?(File.expand_path('~/.gemini/antigravity-cli/antigravity-oauth-token'))
+
+    env = { 'AGY_CLI_DISABLE_AUTO_UPDATE' => '1' }
+    pid = Process.spawn(env, bin, '--print=/usage', out: File::NULL, err: File::NULL, in: File::NULL)
+    deadline = Time.now + AGY_CHECK_TIMEOUT
+    loop do
+      _, st = Process.wait2(pid, Process::WNOHANG)
+      return st.success? if st
+      if Time.now > deadline
+        Process.kill('KILL', pid)
+        Process.wait(pid)
+        return false
+      end
+      sleep 0.2
     end
+  rescue SystemCallError
+    false
   end
 
   def preflight
@@ -442,11 +523,15 @@ class ReviewQueue
                  !ENV['ANTHROPIC_API_KEY'].to_s.empty?)
     checks << ['claude authenticated', claude_ok, "claude CLI missing or not logged in - run 'task login'"]
 
-    if codex_projects?
+    in_use = agents_in_use
+    if in_use.include?('codex')
       codex_ok = system('command -v codex > /dev/null 2>&1') &&
                  (File.exist?(File.expand_path(File.join(env_or('CODEX_HOME', '~/.codex'), 'auth.json'))) ||
                   !ENV['OPENAI_API_KEY'].to_s.empty? || !ENV['CODEX_API_KEY'].to_s.empty?)
       checks << ['codex authenticated', codex_ok, "codex CLI missing or not logged in - run 'task codex-login'"]
+    end
+    if in_use.include?('agy')
+      checks << ['agy authenticated', agy_ok?, "agy CLI missing or not logged in - run 'task agy-login'"]
     end
 
     failed = false

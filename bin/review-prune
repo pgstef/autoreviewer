@@ -3,6 +3,7 @@
 #
 # Removes per-topic build output (<name>/builds/<topic>) and review worktrees
 # (<name>/review/<topic>) older than REVIEW_PRUNE_DAYS (default 7, 0 disables).
+# A project's prune.days in project.yaml overrides that; --days overrides both.
 # A topic's age is the newest mtime across its builds dir, status.yaml files and
 # review dir, so a re-reviewed topic starts over. Keeps builds/master, builds
 # named after a branches/ checkout, topics whose review tmux window is open, and
@@ -14,24 +15,27 @@
 
 require 'fileutils'
 require 'shellwords'
+require 'yaml'
 
 class ReviewPrune
   DAY = 86_400
 
-  def initialize(workspace_dir:, days:, state_dir: nil, active_windows: nil)
+  def initialize(workspace_dir:, days:, state_dir: nil, active_windows: nil, force_days: false)
     @workspace_dir = workspace_dir
     @state_dir = state_dir
-    @days = days.to_i
+    @days = days.to_f
+    @force_days = force_days
     @active_windows = active_windows
   end
 
   def candidates
-    return [] if @days <= 0
-    cutoff = Time.now - @days * DAY
     active = active_windows
     Dir.glob(File.join(@workspace_dir, '*', 'project.yaml')).sort.flat_map do |yaml|
       project_dir = File.dirname(yaml)
       project = File.basename(project_dir)
+      days = project_days(yaml)
+      next [] if days <= 0
+      cutoff = Time.now - days * DAY
       keep = %w[master] + children(File.join(project_dir, 'branches')) + replaying(project_dir, project)
       names = %w[builds review].flat_map { |d| children(File.join(project_dir, d)) }
       names.uniq.sort.filter_map do |topic|
@@ -63,7 +67,7 @@ class ReviewPrune
     list = candidates
     logs = log_candidates
     if list.empty? && logs.empty?
-      out.puts "review-prune: nothing older than #{@days} days"
+      out.puts 'review-prune: nothing to prune'
       return 0
     end
     verb = dry_run ? 'would remove' : 'removing'
@@ -85,6 +89,15 @@ class ReviewPrune
   end
 
   private
+
+  def project_days(yaml)
+    return @days if @force_days
+    prune = (YAML.safe_load_file(yaml) || {})['prune']
+    days = prune['days'] if prune.is_a?(Hash)
+    days.nil? ? @days : days.to_f
+  rescue Psych::Exception, SystemCallError
+    @days
+  end
 
   def remove(c)
     master = c[:master]
@@ -149,5 +162,5 @@ if __FILE__ == $0
   base_dir = File.expand_path('..', __dir__)
   ws = ENV['WORKSPACE_DIR'].to_s.empty? ? File.join(base_dir, 'workspace') : File.expand_path(ENV['WORKSPACE_DIR'])
   state = ENV['STATE_DIR'].to_s.empty? ? File.join(base_dir, 'state') : File.expand_path(ENV['STATE_DIR'])
-  ReviewPrune.new(workspace_dir: ws, state_dir: state, days: days).run(dry_run: !dry_run.nil?)
+  ReviewPrune.new(workspace_dir: ws, state_dir: state, days: days, force_days: !i.nil?).run(dry_run: !dry_run.nil?)
 end

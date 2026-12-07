@@ -17,8 +17,13 @@ class CostStats
               AND prev.version < review_versions.version)
   SQL
 
-  def initialize(scope)
+  COLUMNS = %w[cost_usd est_cost_usd].freeze
+
+  def initialize(scope, column: "cost_usd")
+    raise ArgumentError, column unless COLUMNS.include?(column)
+
     @scope = scope
+    @column = column
   end
 
   # newest first
@@ -42,11 +47,22 @@ class CostStats
     @scope.count - totals.all.count
   end
 
+  AgentRow = Struct.new(:agent, :reviews, :reported, :unique, :post, :withdrawn)
+
+  # per agent over the scope's versions, known agents first
+  def agents
+    @agents ||= AgentCredit.where(review_version_id: @scope.select(:id)).group(:agent)
+                           .pluck(:agent, Arel.sql("COUNT(*)"), Arel.sql("SUM(reported)"), Arel.sql("SUM(unique_count)"),
+                                  Arel.sql("SUM(post_count)"), Arel.sql("SUM(withdrawn_count)"))
+                           .map { |r| AgentRow.new(*r) }
+                           .sort_by { |r| [AgentCredit::AGENTS.index(r.agent) || 99, r.agent] }
+  end
+
   private
 
   def grouped
-    @scope.where.not(cost_usd: nil).where("#{DAY} IS NOT NULL")
+    @scope.where.not(@column => nil).where("#{DAY} IS NOT NULL")
           .group(Arel.sql(DAY), Arel.sql(REREVIEW))
-          .pluck(Arel.sql(DAY), Arel.sql(REREVIEW), Arel.sql("COUNT(*)"), Arel.sql("SUM(review_versions.cost_usd)"))
+          .pluck(Arel.sql(DAY), Arel.sql(REREVIEW), Arel.sql("COUNT(*)"), Arel.sql("SUM(review_versions.#{@column})"))
   end
 end

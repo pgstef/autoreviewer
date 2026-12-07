@@ -10,7 +10,7 @@ module ReviewRun
     attr_reader :path
 
     def self.for(state_dir, agent)
-      new(File.join(state_dir, agent == 'codex' ? 'paused-codex' : 'paused'))
+      new(File.join(state_dir, agent == 'claude' ? 'paused' : "paused-#{agent}"))
     end
 
     def initialize(path)

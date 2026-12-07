@@ -103,6 +103,8 @@ module ReviewRun
 
     attr_reader :is_error, :subtype, :text, :cost_usd, :duration_ms,
                 :num_turns, :session_id, :models, :tokens
+    # what the session passed, nil when none
+    attr_accessor :effort
 
     def self.from_event(event)
       new(event)
@@ -124,6 +126,10 @@ module ReviewRun
 
     def limit_hit?
       is_error && text.match?(LIMIT_RE) && !text.match?(NOT_LIMIT_RE)
+    end
+
+    def refused?
+      false
     end
 
     # "resets 3pm", "resets 3:30pm", "resets Nov 24, 3pm": next such local time; raises on a bad time

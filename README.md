@@ -33,6 +33,7 @@ task setup                   # creates .env; defaults are fine for localhost
 task build
 task login                   # claude auth, one time
 task codex-login             # only for projects using codex
+task agy-login               # only for projects using agy (all/alternate include it by default)
 task up
 task enqueue -- pg_tde 123   # review PR 123
 task attach                  # watch it work; Ctrl-b d to detach
@@ -43,7 +44,7 @@ task attach                  # watch it work; Ctrl-b d to detach
 
 `task enqueue` appends a line to the queue file.
 The orchestrator picks it up, runs the project's ingestion hook (fetch the patch/PR and normalize its metadata), then its build hook for each configured build config, then starts `bin/review-run` in a new tmux window.
-The runner runs the project's review as a series of headless `claude -p` sessions, one per phase, and commits each phase's output.
+The runner runs the project's review as a series of headless agent sessions (`claude -p`, `codex exec` or `agy --print`), one per phase, and commits each phase's output.
 You can watch the formatted stream in the window (`task attach`) but not type into it.
 After the last phase it writes `usage.json` (tokens and cost per phase and model) next to the findings and commits it.
 When the runner finishes, success or failure, it touches the done file, the window auto-closes, and if `AUTO_PUSH=1` the commits are pushed to the workspace's remote.

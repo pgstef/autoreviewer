@@ -93,4 +93,35 @@ class ManifestTest < Minitest::Test
       end
     end
   end
+
+  def fmt_yaml(val)
+    <<~Y
+      routes:
+        r:
+          - name: a
+            prompt: 01-a.md
+      #{val ? "      format: #{val}\n" : ''}
+    Y
+  end
+
+  def test_phase_format_default_1
+    with_manifest(YAML_OK) do |path, _|
+      assert_equal 1, ReviewRun::Manifest.load(path).route('full')[0].format
+    end
+  end
+
+  def test_phase_format_2
+    with_manifest(fmt_yaml(2)) do |path, _|
+      assert_equal 2, ReviewRun::Manifest.load(path).route('r')[0].format
+    end
+  end
+
+  def test_phase_format_invalid
+    [3, '"2"', 'x'].each do |v|
+      with_manifest(fmt_yaml(v)) do |path, _|
+        e = assert_raises(ReviewRun::ManifestError) { ReviewRun::Manifest.load(path) }
+        assert_match(/route r.*phase a.*format/, e.message)
+      end
+    end
+  end
 end

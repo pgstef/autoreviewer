@@ -1,0 +1,31 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Writes findings.json and 05-summary.md of the current version of a topic from its findings/F*.md files.
+#   findings-build --project <project.yaml> <topic>
+
+require 'json'
+require_relative '../lib/review_run/findings_build'
+
+args = ARGV.dup
+idx = args.index('--project')
+yaml = args.slice!(idx, 2)&.last if idx
+topic = args.first
+abort 'usage: findings-build --project <project.yaml> <topic>' unless yaml && topic
+
+project_dir = File.expand_path(File.dirname(yaml))
+meta = File.join(project_dir, 'review', topic, 'metadata.json')
+version = begin
+  JSON.parse(File.read(meta))['version']
+rescue SystemCallError, JSON::ParserError
+  nil
+end
+abort "findings-build: #{topic}: no version in #{meta}" unless version
+
+topic_dir = File.join(project_dir, 'findings', topic)
+vdir = File.join(topic_dir, "v#{version}")
+abort "findings-build: #{vdir} missing" unless Dir.exist?(vdir)
+
+warnings = ReviewRun::FindingsBuild.new(vdir: vdir, topic_dir: topic_dir).run
+warnings.each { |w| warn "findings-build: #{w}" }
+puts "findings-build: wrote #{vdir}"

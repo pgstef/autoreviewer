@@ -7,6 +7,15 @@ Review B (reference): $REFERENCE
 
 Both directories hold a finished review of the same patch version.
 In each, read `05-summary.md` (section "Postable points") and `03-review-validated.md` (findings whose post-worthiness is POST or POST-MINOR).
+
+If a directory has a `findings/` subdirectory (new format, no `03-review-validated.md`), its postable points are:
+
+- the `### N.` points of `05-summary.md`, section "Postable points";
+- the `findings/F*.md` files whose header has `post: POST` or `post: POST-MINOR` and `state: open` or `state: regressed`.
+
+Use the title of the finding file or summary point as the point title.
+Findings in other states, or rated FYI, are not postable; use them for the level notes below.
+
 Read other files in the directory only when a point is unclear without them.
 
 The postable points of a review are its findings rated POST or POST-MINOR.

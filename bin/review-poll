@@ -20,6 +20,7 @@ require 'net/http'
 require 'uri'
 require 'set'
 require_relative '../lib/branch_poll'
+require_relative '../lib/review_run/queue_state'
 
 $stdout.sync = true
 
@@ -289,11 +290,11 @@ class ReviewPoll
     log "#{proj[:name]}: hackorum baseline recorded"
   end
 
+  # pending lines, minus the one under review (it may be an older version)
   def queued_topics(project)
-    return Set.new unless File.exist?(@queue_file)
-    offset = File.exist?(@queue_processed_file) ? File.read(@queue_processed_file).strip.to_i : 0
-    lines = File.readlines(@queue_file, chomp: true).reject(&:empty?)
-    lines.drop(offset + 1).filter_map do |l|
+    qs = ReviewRun::QueueState.new(@queue_file, @queue_processed_file)
+    qs.pending.filter_map do |i, l|
+      next if i == qs.in_flight
       w = l.split
       w[1] if w[0] == project
     end.to_set

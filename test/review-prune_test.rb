@@ -26,10 +26,11 @@ class ReviewPruneTest < Minitest::Test
     FileUtils.touch(path, mtime: t)
   end
 
-  def proj(dir, name)
+  def proj(dir, name, yaml: nil)
     pdir = File.join(dir, name)
     FileUtils.mkdir_p(pdir)
-    FileUtils.touch(File.join(pdir, 'project.yaml'))
+    f = File.join(pdir, 'project.yaml')
+    yaml ? File.write(f, yaml) : FileUtils.touch(f)
     pdir
   end
 
@@ -89,6 +90,30 @@ class ReviewPruneTest < Minitest::Test
     with_workspace do |dir|
       mkdir_aged(File.join(proj(dir, 'pg'), 'builds', 'pr1'), 60)
       assert_empty pruner(dir, days: 0).candidates
+    end
+  end
+
+  def test_project_prune_days_overrides_default
+    with_workspace do |dir|
+      pg = proj(dir, 'pg', yaml: "name: pg\nprune:\n  days: 2\n")
+      off = proj(dir, 'off', yaml: "prune: { days: 0 }\n")
+      mkdir_aged(File.join(pg, 'builds', 'pr1'), 3)
+      mkdir_aged(File.join(pg, 'builds', 'pr2'), 1)
+      mkdir_aged(File.join(proj(dir, 'tde'), 'builds', 'pr3'), 3)
+      mkdir_aged(File.join(off, 'builds', 'pr4'), 60)
+      assert_equal [['pg', 'pr1']], topics(pruner(dir).candidates)
+    end
+  end
+
+  def test_forced_days_override_project
+    with_workspace do |dir|
+      pg = proj(dir, 'pg', yaml: "prune:\n  days: 2\n")
+      mkdir_aged(File.join(pg, 'builds', 'pr1'), 3)
+      mkdir_aged(File.join(pg, 'builds', 'pr2'), 1)
+      forced = ReviewPrune.new(workspace_dir: dir, days: 0.5, force_days: true, active_windows: [])
+      assert_equal [['pg', 'pr1'], ['pg', 'pr2']], topics(forced.candidates)
+      forced = ReviewPrune.new(workspace_dir: dir, days: 30, force_days: true, active_windows: [])
+      assert_empty forced.candidates
     end
   end
 
@@ -202,7 +227,7 @@ class ReviewPruneTest < Minitest::Test
       assert_match(%r{would remove logs/pg-pr1-v1}, out)
       assert_equal 3, Dir.children(logs).size
       out, = Open3.capture2e(env.merge('REVIEW_PRUNE_DAYS' => '0'), script)
-      assert_match(/nothing older than 0 days/, out)
+      assert_match(/nothing to prune/, out)
       assert_equal 3, Dir.children(logs).size
     end
   end

@@ -3,7 +3,7 @@ require 'yaml'
 module ReviewRun
   class ManifestError < StandardError; end
 
-  Phase = Struct.new(:name, :prompt, :output, :model, :effort, :shared, :skip_if, keyword_init: true) do
+  Phase = Struct.new(:name, :prompt, :output, :model, :effort, :shared, :skip_if, :format, keyword_init: true) do
     def skip?(outdir_abs)
       return false unless skip_if
 
@@ -63,9 +63,14 @@ module ReviewRun
           raise ManifestError, "route #{rname}: phase #{name}: prompt not found: #{prompt}"
         end
 
+        fmt = h.fetch('format', 1)
+        unless [1, 2].include?(fmt) && fmt.is_a?(Integer)
+          raise ManifestError, "route #{rname}: phase #{name}: format must be 1 or 2"
+        end
+
         Phase.new(name: name, prompt: prompt, output: h['output'],
                   model: h['model'] || default_model, effort: h['effort'] || default_effort,
-                  shared: h['shared'] || false, skip_if: h['skip_if'])
+                  shared: h['shared'] || false, skip_if: h['skip_if'], format: fmt)
       end
     end
   end

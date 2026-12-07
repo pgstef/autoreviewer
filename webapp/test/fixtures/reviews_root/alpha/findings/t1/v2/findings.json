@@ -2,5 +2,15 @@
   "severity": {"BUG": 1, "LIKELY_BUG": 0, "SUSPICIOUS": 2, "RISKY": 0, "NITPICK": 3, "TYPO": 0},
   "post": 2,
   "fyi": 4,
-  "withdrawn": 1
+  "withdrawn": 1,
+  "findings": [
+    {"title": "Lock leak in pushdown", "section": "confirmed", "severity": "BUG", "post": "POST", "found_by": ["claude", "codex"]},
+    {"title": "Odd cast", "section": "downgraded", "severity": "NITPICK", "post": "FYI", "found_by": ["codex"]},
+    {"title": "Ghost race", "section": "withdrawn", "severity": null, "post": null, "found_by": ["codex"]}
+  ],
+  "credits": {
+    "claude": {"reported": 1, "unique": 0, "post": 1, "withdrawn": 0},
+    "codex": {"reported": 2, "unique": 1, "post": 1, "withdrawn": 1},
+    "agy": {"reported": 0, "unique": 0, "post": 0, "withdrawn": 0}
+  }
 }

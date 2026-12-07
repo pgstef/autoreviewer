@@ -1,0 +1,21 @@
+# USD per 1M tokens, API list price, standard tier; checked 2026-12-03 (third-party listings).
+# Estimates for agents that report no cost of their own (codex, agy); claude reports its own.
+# Longest model-name prefix wins. cache_write missing: priced as input.
+# Reasoning/thinking tokens are part of output for both codex and agy.
+gpt-6.2-astra:
+  input: 8.0
+  cache_read: 0.40
+  output: 40.0
+gemini-4-neon:
+  input: 3.0
+  cache_read: 0.15
+  output: 15.0
+# carbon and argon: doubled 2026-12-01 (was 2 / 0.10 / 10)
+gemini-4-carbon:
+  input: 4.0
+  cache_read: 0.20
+  output: 20.0
+gemini-4-argon:
+  input: 4.0
+  cache_read: 0.20
+  output: 20.0
