@@ -19,6 +19,7 @@ require 'shellwords'
 require 'net/http'
 require 'uri'
 require 'set'
+require_relative '../lib/branch_poll'
 
 $stdout.sync = true
 
@@ -75,6 +76,7 @@ class ReviewPoll
       {
         name:        raw_name.is_a?(String) ? raw_name : dir_name,
         source:      cfg['source'],
+        branches:    cfg.dig('poll', 'branches') == true,
         prefix:      cfg['topic_prefix'] || 'pr',
         base_branch: cfg['base_branch'],
         master_dir:  File.join(@projects_dir, dir_name, 'master'),
@@ -443,6 +445,12 @@ class ReviewPoll
     nil
   end
 
+  # Fork branches reviewed before a PR exists (poll.branches), see lib/branch_poll.rb.
+  def branch_poll
+    @branch_poll ||= BranchPoll.new(state_file: File.join(File.dirname(@state_file), 'branch-poll.state'),
+                                    queued: method(:queued_topics), log: method(:log))
+  end
+
   def enqueue_topic(project, topic)
     system(File.join(@base_dir, 'bin', 'enqueue'), project, topic,
            out: File::NULL, err: File::NULL)
@@ -503,6 +511,13 @@ class ReviewPoll
           process_hackorum(proj, fetch: hackorum_fetch, enqueue: enqueue, now: now)
         rescue StandardError => e
           log "WARNING: #{proj[:name]}: hackorum step crashed: #{e.class}: #{e.message}"
+        end
+      end
+      if proj[:source] && proj[:branches]
+        begin
+          branch_poll.run(proj, prs.map { |pr| pr[:head] }, enqueue: enqueue, now: now)
+        rescue StandardError => e
+          log "WARNING: #{proj[:name]}: branch step crashed: #{e.class}: #{e.message}"
         end
       end
       next unless proj[:source]

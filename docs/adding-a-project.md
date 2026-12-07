@@ -255,8 +255,25 @@ It:
 - writes normalized `metadata.json` (`project, topic, version, title, source_url, base_branch, branch_owner, branch, head_sha`); `source_url` is the GitHub compare page, `title` the commit subject for a single commit, else `<owner>:<branch>`.
 
 The review base is always the project's `base_branch`, as there is no PR to say otherwise.
-The poller does not watch branches: enqueue again after a push.
+
+By default the poller does not watch branches: enqueue again after a push.
+To have reviewed branches re-reviewed when they get new commits, add `branches: true` to the `poll` block:
+
+```yaml
+poll:
+  enabled: true
+  branches: true
+```
+
+A branch is watched while `<name>/findings/br-<owner>__<branch>/` exists: the first review is always enqueued by hand, and removing the findings ends the watch.
+Each cycle the poller lists the branches of every watched fork (`git ls-remote`, no token) and enqueues a topic once its head has changed and stayed the same for `debounce_minutes`, as for a PR.
+A head reviewed by hand meanwhile, or already waiting in the queue, is not enqueued again.
+A branch that was deleted, or a fork that cannot be listed, is skipped.
+The state is in `state/branch-poll.state`, apart from the PR poll state.
+
 Once the PR is opened it is a separate `pr<N>` topic; the two are not linked.
+A watched branch whose head is the head of an open PR of the project (a draft included) is not enqueued: the review happens on the PR.
+Remove the `br-` topic then (`findings/`, `review/` and `builds/`), or keep its findings for the record: it costs one `git ls-remote` per cycle.
 
 ### Command template and drift check
 
