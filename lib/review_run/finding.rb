@@ -1,4 +1,5 @@
 require 'date'
+require 'time'
 require 'yaml'
 
 module ReviewRun
