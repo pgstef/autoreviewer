@@ -41,7 +41,7 @@
         th Reviews
         th Reported
         th Unique
-        th Post
+        th Important
         th Withdrawn
     tbody
       - @stats.agents.each do |a|
@@ -49,4 +49,4 @@
           td = a.agent
           - [a.reviews, a.reported, a.unique, a.post, a.withdrawn].each do |n|
             td.num = n
-  p.dim Reported, unique and post exclude findings withdrawn by validation; unique means no other agent reported it.
+  p.dim Reported, unique and important exclude findings withdrawn by validation; unique means no other agent reported it.

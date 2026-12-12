@@ -42,3 +42,5 @@ commit_review:
   command: postgres:review-commits
   window: "02:00-05:00"
   max_batch: 10
+  # optional: each listed agent reviews every batch
+  # agents: [claude, agy]

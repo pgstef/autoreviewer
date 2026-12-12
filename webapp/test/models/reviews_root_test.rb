@@ -149,4 +149,33 @@ class ReviewsRootTest < ActiveSupport::TestCase
       assert_nil topic.version(3).default_file
     end
   end
+
+  test "commit_review project splits commit topics into -commits project" do
+    with_reviews_root do |_, dir|
+      File.write(File.join(dir, "alpha/project.yaml"), "name: alpha\ncommit_review:\n  command: alpha:review-commits\n")
+      FileUtils.mkdir_p(File.join(dir, "alpha/findings/c0123abcdef/v1"))
+      root = ReviewsRoot.new(path: dir)
+
+      assert_equal %w[alpha alpha-commits beta], root.projects.map(&:name)
+      assert_equal %w[t1], root.project("alpha").topics.map(&:name)
+      assert_equal %w[c0123abcdef], root.project("alpha-commits").topics.map(&:name)
+      assert_nil root.project("alpha").topic("c0123abcdef")
+      assert_nil root.project("alpha-commits").topic("t1")
+      v = root.project("alpha-commits").topic("c0123abcdef").version(1)
+      assert_equal "alpha-commits", v.project_name
+      assert_equal "alpha/findings/c0123abcdef/v1", v.relpath
+      assert_equal "alpha-commits", root.project_name_for("alpha", "c0123abcdef")
+      assert_equal "alpha", root.project_name_for("alpha", "t1")
+      assert_equal "beta", root.project_name_for("beta", "cafe")
+    end
+  end
+
+  test "no -commits project without commit_review" do
+    with_reviews_root do |root, dir|
+      FileUtils.mkdir_p(File.join(dir, "beta/findings/c0123abcdef/v1"))
+      assert_nil root.project("beta-commits")
+      assert_nil root.project("nope-commits")
+      assert_includes root.project("beta").topics.map(&:name), "c0123abcdef"
+    end
+  end
 end

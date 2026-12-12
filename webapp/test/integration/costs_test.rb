@@ -35,6 +35,14 @@ class CostsTest < ActionDispatch::IntegrationTest
     assert_select "p.skipped", text: "2 reviews not counted (no cost data)"
   end
 
+  test "HIDE_COST hides page" do
+    ENV["HIDE_COST"] = "1"
+    get "/costs"
+    assert_response :not_found
+  ensure
+    ENV.delete("HIDE_COST")
+  end
+
   test "project and route filters" do
     get "/costs?project=beta"
     assert_empty cells

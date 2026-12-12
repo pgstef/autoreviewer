@@ -5,6 +5,7 @@ it indexes review findings, metadata, and PR discussion into sqlite and serves t
 It never writes back to the reviewed repos -- read-only over the workspace checkout.
 
 `REVIEWS_ROOT` points at the workspace root, which holds one directory per project (each with a `project.yaml` and a `findings/` tree) directly at its top level -- no extra path prefix.
+Projects with a `commit_review` section are split in two: `c<hex>` topics (commit reviews) show up as a separate `<name>-commits` project.
 
 ## Dev setup
 

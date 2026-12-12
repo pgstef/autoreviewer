@@ -71,7 +71,7 @@ module ReviewRun
       latest = {}
       Dir.glob(File.join(File.dirname(@vdir), 'v*')).each do |dir|
         v = File.basename(dir)[/\Av(\d+)\z/, 1]&.to_i
-        next unless v
+        next unless v && v <= @version
 
         finding_paths(dir).each do |path|
           f = Finding.parse(path)
@@ -177,16 +177,16 @@ module ReviewRun
         return agent
       end
 
-      return 'nothing to post' if points.empty?
+      return 'none' if points.empty?
 
-      "yes, #{points.size} #{points.size == 1 ? 'point' : 'points'}"
+      "#{points.size} #{points.size == 1 ? 'finding' : 'findings'}"
     end
 
     def warn_optional_with_points
       return if points.empty? || @warned_optional
 
       @warned_optional = true
-      @warnings << "Post is 'optional +1' but #{points.size} postable points exist"
+      @warnings << "Post is 'optional +1' but #{points.size} important findings exist"
     end
 
     def short_form?
@@ -195,7 +195,7 @@ module ReviewRun
 
     def summary
       out = ["# Review Summary: #{@topic} v#{@version}", '']
-      out << "**Post:** #{post_line}"
+      out << "**Important:** #{post_line}"
       %w[Idea\ verdict Design\ verdict Readiness].each { |k| out << "**#{k}:** #{@header[k] || 'unknown'}" }
       out << ''
       sections = short_form? ? [checked_section, fyi_section] : full_sections
@@ -203,7 +203,7 @@ module ReviewRun
     end
 
     def full_sections
-      [assessment_section, points_section, checked_section, fyi_section, dismissed_section, withdrawn_section,
+      [findings_table, assessment_section, points_section, checked_section, fyi_section, dismissed_section, withdrawn_section,
        tests_section, history_section, stats_section]
     end
 
@@ -215,18 +215,37 @@ module ReviewRun
       body = points.each_with_index.flat_map do |f, i|
         ['', "### #{i + 1}. #{point_heading(f)}", '', post_text(f)]
       end
-      ['## Postable points', *body]
+      ['## Important findings', *body]
+    end
+
+    def evidence(f)
+      if f['kind'] == 'design' then 'design question'
+      elsif f['verified'] == 'repro' then 'reproduced'
+      else 'from the hunk'
+      end
     end
 
     def point_heading(f)
-      kind = if f['kind'] == 'design' then 'design question'
-             elsif f['verified'] == 'repro' then 'reproduced'
-             else 'from the hunk'
-             end
-      parts = [f['origin'] || 'new', kind]
-      parts << "unposted since v#{f['first_seen']}" if carried_unposted?(f)
+      parts = [f['origin'] || 'new', evidence(f)]
+      parts << "since v#{f['first_seen']}" if carried_unposted?(f)
       by = f.found_by.empty? ? '' : " (Found by: #{f.found_by.join(', ')})"
-      "#{f['title']} (#{parts.join(', ')})#{by}"
+      "#{f['id']}: #{f['title']} (#{parts.join(', ')})#{by}"
+    end
+
+    def findings_table
+      others = @findings.select { |f| f.live? && f['post'] == 'FYI' }
+      return nil if points.empty? && others.empty?
+
+      rows = points.each_with_index.map { |f, i| table_row((i + 1).to_s, f, "##{f['id'].downcase}") } +
+             others.map { |f| table_row('-', f, "findings/#{f['id']}.md") }
+      ['## Findings', '', '| # | ID | Severity | Finding | Evidence | Since |', '|---|----|----------|---------|----------|-------|',
+       *rows]
+    end
+
+    def table_row(num, f, href)
+      title = f['title'].to_s.gsub(/([\[\]\\|])/) { "\\#{Regexp.last_match(1)}" }
+      since = f['state'] == 'regressed' ? "regressed, v#{f['first_seen']}" : "v#{f['first_seen']}"
+      "| #{num} | #{f['id']} | #{f['severity'] || '-'} | [#{title}](#{href}) | #{evidence(f)} | #{since} |"
     end
 
     def post_text(f)
@@ -259,22 +278,24 @@ module ReviewRun
 
     def fyi_section
       items = @findings.select { |f| f.live? && f['post'] == 'FYI' }
-      bullet_section('FYI Findings', items) { |f| fyi_line(f) }
+      bullet_section('Other findings', items) { |f| fyi_line(f) }
     end
 
     def fyi_line(f)
-      line = [f['severity'], f['title']].compact.join(' ')
+      line = "#{f['id']}: #{[f['severity'], f['title']].compact.join(' ')}"
       f['location'] ? "#{line} (#{f['location']})" : line
     end
 
     def dismissed_section
       bullet_section('Dismissed', @findings.select { |f| f['state'] == 'dismissed' }) do |f|
-        "#{f['title']} (#{f['dismissed_by'] || 'by the list'})"
+        "#{f['id']}: #{f['title']} (#{f['dismissed_by'] || 'by the list'})"
       end
     end
 
     def withdrawn_section
-      bullet_section('Withdrawn Findings', @findings.select { |f| f['state'] == 'withdrawn' }) { |f| f['title'] }
+      bullet_section('Withdrawn Findings', @findings.select { |f| f['state'] == 'withdrawn' }) do |f|
+        "#{f['id']}: #{f['title']}"
+      end
     end
 
     def bullet_section(title, items)
@@ -293,7 +314,7 @@ module ReviewRun
 
     def history_section
       versions = @history_findings.flat_map { |f| history_of(f).keys }.uniq.sort
-      return nil if versions.empty?
+      return nil if versions.size < 2
 
       rows = @history_findings.map do |f|
         h = history_of(f)
@@ -317,10 +338,10 @@ module ReviewRun
       ['## Statistics', '',
        "- Total findings: #{@findings.size}",
        "- Open: #{live.size}",
-       "- Recommended to post (POST): #{live.count { |f| f['post'] == 'POST' }}",
-       "- Minor, cheap to post (POST-MINOR): #{live.count { |f| f['post'] == 'POST-MINOR' }}",
-       "- FYI: #{live.count { |f| f['post'] == 'FYI' }}",
-       "- Carried, still unposted: #{points.count { |f| carried_unposted?(f) }}",
+       "- Important: #{live.count { |f| f['post'] == 'POST' }}",
+       "- Important, minor: #{live.count { |f| f['post'] == 'POST-MINOR' }}",
+       "- Other: #{live.count { |f| f['post'] == 'FYI' }}",
+       "- Important, carried from earlier versions: #{points.count { |f| carried_unposted?(f) }}",
        "- With reproducer: #{@findings.count { |f| f['repro'] }}",
        "- Fixed: #{count.('fixed')}",
        "- Dismissed: #{count.('dismissed')}",

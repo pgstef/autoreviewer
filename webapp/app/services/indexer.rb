@@ -42,6 +42,7 @@ class Indexer
   def changed_version_keys(old, new)
     out, status = @root.git("diff", "--name-only", "--no-renames", "#{old}..#{new}")
     return nil unless status.success? # e.g. force push, gc'd sha -> full reindex
+    return nil if out.match?(%r{^[^/]+/project\.yaml$}) # may move topics between projects
 
     out.lines.filter_map { |l|
       m = l.match(%r{\A([^/]+)/findings/([^/]+)/v(\d+)/})
@@ -50,7 +51,8 @@ class Indexer
   end
 
   def reindex_keys(keys)
-    keys.each do |project, topic, version|
+    keys.each do |dir, topic, version|
+      project = @root.project_name_for(dir, topic)
       v = @root.project(project)&.topic(topic)&.version(version)
       v ? index_version(v) : remove_version(project, topic, version)
     end
@@ -87,6 +89,7 @@ class Indexer
       )
       rv.save! if rv.changed?
       index_credits(rv, v.credits)
+      index_people(rv, meta)
 
       old_ids = rv.documents.pluck(:id)
       Document.fts_delete(old_ids)
@@ -111,6 +114,7 @@ class Indexer
       Document.fts_delete(rv.documents.pluck(:id))
       rv.documents.delete_all(:delete_all) # dependent: nil means delete_all would nullify instead of delete
       rv.agent_credits.delete_all
+      rv.review_people.delete_all
       rv.destroy!
     end
   end
@@ -120,6 +124,22 @@ class Indexer
     credits.each do |agent, c|
       rv.agent_credits.create!(agent: agent, reported: count(c["reported"]), unique_count: count(c["unique"]),
                                post_count: count(c["post"]), withdrawn_count: count(c["withdrawn"]))
+    end
+  end
+
+  def index_people(rv, meta)
+    rv.review_people.delete_all
+    ReviewPerson::ROLES.each do |role|
+      list = meta["#{role}s"]
+      next unless list.is_a?(Array)
+
+      list.each do |p|
+        next unless p.is_a?(Hash) && p["name"].is_a?(String) && !p["name"].strip.empty?
+
+        email = p["email"].is_a?(String) && !p["email"].strip.empty? ? p["email"].strip : nil
+        rv.review_people.create!(role: role, name: p["name"], email: email,
+                                 name_key: ReviewPerson.key(p["name"]), email_key: ReviewPerson.key(email))
+      end
     end
   end
 

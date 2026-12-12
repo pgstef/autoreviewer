@@ -8,15 +8,15 @@ module ReviewRun
                   'it is the discussion as of the original review; use it as it is and do not fetch or regenerate it.'
 
     DISCOVERY_NOTE = 'Discovery pass: run only the overview, design review and code review phases of the instructions below, ' \
-                     'then stop. Do not validate findings, do not cross-reference the discussion, and do not write a summary, ' \
-                     'findings.json or a reply draft. Do not read or write anything in the version directory outside the ' \
+                     'then stop. Do not validate findings, do not cross-reference the discussion, and do not write a summary ' \
+                     'or findings.json. Do not read or write anything in the version directory outside the ' \
                      'output directory above; another reviewer works there independently.'
 
     DISCOVERY_NOTE_V2 = 'Discovery pass: other reviewers share the output directory with you. Before anything else read ' \
                         '`rerun.json` and every existing `findings/F*.md` in it. Run only the setup, scope and code review steps ' \
                         'of the instructions below, then stop. File only new findings: new `findings/F<n>.md` files and ' \
                         'their `tests/F<n>.sh` or `tests/F<n>/`. Never modify or delete existing files. Do not write the ' \
-                        'overview, design review, checks, assessment, summary or reply draft.'
+                        'overview, design review, checks, assessment or summary.'
 
     def self.primary_note_v2(agents)
       return nil if agents.empty?
@@ -48,8 +48,9 @@ module ReviewRun
       "#{header(phase, ctx)}\n#{text}"
     end
 
-    def self.render_command(path:, args:)
-      body(path).gsub('$ARGUMENTS') { args }
+    def self.render_command(path:, args:, agent: nil)
+      text = body(path).gsub('$ARGUMENTS') { args }
+      agent ? text.gsub('$AGENT') { agent } : text
     end
 
     def self.body(path)

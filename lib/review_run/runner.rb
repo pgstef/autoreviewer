@@ -37,6 +37,7 @@ module ReviewRun
     DISCOVERY = 'discovery-'.freeze
     DISCOVERY_OUTPUT = '02-code-review.md'.freeze
     DISCOVERY_SKIP = 'usage limit (long)'.freeze
+    DISCOVERY_SKIP_SHORT = 'usage limit'.freeze
     DISCOVERY_REFUSED = 'refused'.freeze
     # what a format-2 discovery may add, relative to the outdir
     DISCOVERY_ADDS = %r{\A(?:findings/F\d+\.md|tests/F\d+(?:\.sh|/.+)|discussion\.txt|patches/.+|00-overview\.md)\z}
@@ -44,9 +45,10 @@ module ReviewRun
 
     # agent: the one running now, phases run on it; a usage limit may switch it
     # refused: agents whose provider refused this review's content
+    # skip_long: give up instead of waiting once the agent is long-limited
     Review = Struct.new(:project, :topic, :version, :route, :yaml, :manifest, :phases,
                         :outdir, :prev_dir, :window, :agents, :agent, :refused, :format, :triage,
-                        keyword_init: true)
+                        :skip_long, keyword_init: true)
     CommitPhase = Struct.new(:name, :model, :effort)
 
     # agent: force one agent for every run, no switching
@@ -95,6 +97,7 @@ module ReviewRun
       return false if triage == false
       return run_identical(rv, usage, triage['previous']) if triage&.dig('class') == 'identical'
 
+      skip_small_discovery(rv, usage, triage)
       rv.phases.each_with_index do |phase, idx|
         if (why = skip_reason(rv, phase, outdir_abs, usage))
           say "skip #{phase.name}: #{why}"
@@ -118,22 +121,18 @@ module ReviewRun
       window = "#{project}-commits-#{from[0, 7]}-#{to[0, 7]}"
       path = commit_command_path(project)
       begin
-        agents = Agents::Config.single_run(YAML.safe_load_file(File.join(project_dir(project), 'project.yaml')))
+        agents = Agents::Config.commits(YAML.safe_load_file(File.join(project_dir(project), 'project.yaml')))
       rescue Agents::ConfigError => e
         raise RunError, "#{project}/project.yaml: #{e.message}"
       end
-      rv = Review.new(project: project, topic: range, version: nil, route: 'commits', window: window,
-                      agents: agents, refused: [])
-      rv.agent = pick_agent(rv, nil)
-      phase = CommitPhase.new('commits', 'opus', nil)
-      prompt = Prompt.render_command(path: path, args: range)
-      log = File.join(@state_dir, 'logs', window, 'commits.jsonl')
-      say "=== commit review #{project} #{range}, #{agent_desc(rv)}, model #{rv.agents.model(rv.agent, phase)}"
-      _started, result, status, reason = run_past_limit(rv, phase, log) { prompt }
-      reason ||= session_failure(rv.agent, result, status)
-      log_usage(rv, phase, reason ? 'failed' : 'ok', result)
-      return fail_review(project, window.delete_prefix("#{project}-"), reason) if reason
+      each = !@forced && agents.multi?
+      runs = each ? agents.pool.map { |a| agents.solo(a) } : [agents]
+      results = runs.map { |cfg| commit_run(project, range, window, path, cfg, each) }
+      fails = results.grep(String)
+      fails = ['every agent long-limited, batch not reviewed'] if results.all?(:skipped)
+      return fail_review(project, window.delete_prefix("#{project}-"), fails.join('; ')) if fails.any?
 
+      fill_commit_people(project)
       say "=== commit review #{project} #{range} done"
       true
     rescue StandardError => e
@@ -299,6 +298,34 @@ module ReviewRun
       finish(rv, usage)
     end
 
+    # small change: the review runs on the primary alone, discovery phases recorded as skipped
+    def skip_small_discovery(rv, usage, triage)
+      why = no_discovery_reason(rv, usage, triage) or return
+
+      discovery = rv.phases.select { |p| discovery?(rv, p) }
+      agents = discovery.to_h { |p| [p.name, discovery_agent(rv, p)] }
+      rv.phases -= discovery
+      say "#{why}: discovery skipped"
+      return if usage.last_status(rv.phases.last.name) == 'ok'
+
+      fresh = agents.reject { |name, _| usage.last_status(name) == 'skipped' }
+      fresh.each { |name, agent| usage.skip(phase: name, agent: agent, reason: why, started_at: @clock.call) }
+      usage.write if fresh.any?
+    end
+
+    # nil: discovery runs. A review begun with discovery keeps it.
+    def no_discovery_reason(rv, usage, triage)
+      list = rv.agents.discovery_on
+      return nil unless multi?(rv) && list && rv.prev_dir
+      return nil unless format2?(rv) && rv.triage && !@replay
+      return nil if usage.discovery_base
+      return nil if rv.phases.any? { |p| discovery?(rv, p) && ![nil, 'skipped'].include?(usage.last_status(p.name)) }
+      return 'no triage' unless triage
+      return 'triage fallback' if triage['fallback']
+
+      "triage #{triage['class']}" unless list.include?(triage['class'])
+    end
+
     def carried_design(text, prev)
       lines = text.lines
       lines.shift if lines.first&.start_with?('Carried from v')
@@ -371,6 +398,34 @@ module ReviewRun
 
     def single_agent?(rv)
       @forced || Agents::NAMES.include?(rv.agents.mode)
+    end
+
+    # each: one of several agents reviewing the batch, skipped while long-limited;
+    # failure reason, :skipped, or nil when done
+    def commit_run(project, range, window, path, agents, each)
+      rv = Review.new(project: project, topic: range, version: nil, route: 'commits', window: window,
+                      agents: agents, refused: [], skip_long: each)
+      rv.agent = pick_agent(rv, nil)
+      phase = CommitPhase.new('commits', 'opus', nil)
+      return skip_commits(rv, phase) if each && @pauses[rv.agent].long?(@clock.call)
+
+      log = File.join(@state_dir, 'logs', window, each ? "commits-#{rv.agent}.jsonl" : 'commits.jsonl')
+      say "=== commit review #{project} #{range}, #{agent_desc(rv)}, model #{rv.agents.model(rv.agent, phase)}"
+      _started, result, status, reason = run_past_limit(rv, phase, log) do
+        Prompt.render_command(path: path, args: range, agent: rv.agent)
+      end
+      return skip_commits(rv, phase) if reason == DISCOVERY_SKIP
+
+      reason ||= session_failure(rv.agent, result, status)
+      log_usage(rv, phase, reason ? 'failed' : 'ok', result)
+      reason && (each ? "#{rv.agent}: #{reason}" : reason)
+    end
+
+    def skip_commits(rv, phase)
+      t = @pauses[rv.agent].until_time
+      say "#{rv.agent} long-limited#{" until #{fmt_time(t)}" if t}, commit review skipped"
+      log_usage(rv, phase, 'skipped', nil)
+      :skipped
     end
 
     def commit_command_path(project)
@@ -525,7 +580,8 @@ module ReviewRun
                       started_at: started, agent: rv.agent)
           usage.write
         end
-        next if switch_agent(rv) || multi_long_limit?(rv, phase, until_t)
+        return [started, result, status, DISCOVERY_SKIP] if rv.skip_long && @pauses[rv.agent].long?(@clock.call)
+        next if switch_agent(rv) || multi_dropped?(rv, phase, until_t)
 
         notified ||= notify_long_limit(rv, until_t)
         wait_for_reset(rv, phase, until_t, hits)
@@ -690,30 +746,37 @@ module ReviewRun
       rv.agents.secondaries.select { |a| a != rv.agent && usage.last_status("#{DISCOVERY}#{a}") == 'ok' }
     end
 
-    # sets the agent before each try; false: skip the discovery, its agent is long-limited.
-    # The review runs on the primary unless it is long-limited, then on the first other pool agent
-    # that is not; all long-limited: wait for the earliest reset.
+    # sets the agent before each try; false: skip the discovery, its agent is dropped.
+    # The review runs on the primary unless it is dropped, then on the first other pool agent
+    # that is not; all dropped: wait for the earliest reset.
     def multi_pick(rv, phase, usage)
       return true unless multi?(rv)
 
       now = @clock.call
-      return !@pauses[rv.agent].long?(now) if discovery?(rv, phase)
+      return !dropped?(rv, rv.agent, now) if discovery?(rv, phase)
 
       primary = rv.agents.primary
       order = [primary] + rv.agents.secondaries - rv.refused
-      agent = order.find { |a| !@pauses[a].long?(now) } || wait_for_earliest(order, now)
+      agent = order.find { |a| !dropped?(rv, a, now) } || wait_for_earliest(order, now)
       if agent != primary && rv.agent != agent
-        say "primary #{primary} #{rv.refused.include?(primary) ? 'refused the content' : 'long-limited'}, " \
-            "review runs on #{agent}"
+        why = if rv.refused.include?(primary) then 'refused the content'
+              else @pauses[primary].long?(now) ? 'long-limited' : 'limited'
+              end
+        say "primary #{primary} #{why}, review runs on #{agent}"
         usage.degraded!
       end
       rv.agent = agent
       true
     end
 
+    def dropped?(rv, agent, now)
+      states = rv.agents.pool.to_h { |a| [a, @pauses[a].state(now)] }
+      Agents.dropped?(agent, rv.agents.pool, states, rv.agents.max_paused)
+    end
+
     # not waited out: multi_pick degrades on the next try
-    def multi_long_limit?(rv, phase, until_t)
-      return false unless multi?(rv) && until_t - @clock.call > Pause::LONG
+    def multi_dropped?(rv, phase, until_t)
+      return false unless multi?(rv) && dropped?(rv, rv.agent, @clock.call)
 
       say "#{rv.agent} usage limit in phase #{phase.name}, paused until #{fmt_time(until_t)}"
       true
@@ -721,7 +784,7 @@ module ReviewRun
 
     def wait_for_earliest(agents, now)
       agent, t = agents.map { |a| [a, @pauses[a].until_time || now] }.min_by(&:last)
-      say "#{agents.join(' and ')} long-limited, waiting for #{agent} until #{fmt_time(t)}"
+      say "#{agents.join(' and ')} paused, waiting for #{agent} until #{fmt_time(t)}"
       @sleeper.call([(t - now).ceil, 0].max)
       agent
     end
@@ -732,10 +795,12 @@ module ReviewRun
         say "#{rv.agent} refused the content, discovery skipped"
         log_usage(rv, phase, 'refused', refused)
       else
+        long = @pauses[rv.agent].long?(@clock.call)
         t = @pauses[rv.agent].until_time
-        say "#{rv.agent} long-limited#{" until #{fmt_time(t)}" if t}, discovery skipped"
+        say "#{rv.agent} #{long ? 'long-limited' : 'limited'}#{" until #{fmt_time(t)}" if t}, discovery skipped"
+        reason = long ? DISCOVERY_SKIP : DISCOVERY_SKIP_SHORT
       end
-      usage.skip(phase: phase.name, agent: rv.agent, reason: refused ? refusal(refused) : DISCOVERY_SKIP,
+      usage.skip(phase: phase.name, agent: rv.agent, reason: refused ? refusal(refused) : reason,
                  started_at: @clock.call, result: refused)
       usage.discovery_base = nil
       usage.degraded!
@@ -860,8 +925,7 @@ module ReviewRun
       paths = [meta]
       paths << File.join(rv.outdir, 'findings.json') if done
       if done && format2?(rv)
-        paths += %w[05-summary.md findings tests assessment.md 02-checks.md 00-overview.md 01-design-review.md
-                    06-reply-draft.md].map do |f|
+        paths += %w[05-summary.md findings tests assessment.md 02-checks.md 00-overview.md 01-design-review.md].map do |f|
           File.join(rv.outdir, f)
         end
       end
@@ -877,6 +941,19 @@ module ReviewRun
       say "WARNING: #{name} failed (continuing)" unless st.success?
     rescue SystemCallError => e
       say "WARNING: #{name}: #{e.message}"
+    end
+
+    def fill_commit_people(project)
+      yaml = File.join(project_dir(project), 'project.yaml')
+      out, st = Open3.capture2e(File.join(@base_dir, 'bin', 'findings-metadata'), '--commit-people', '--project', yaml)
+      out.each_line { |l| @out.print "  #{l}" }
+      return say 'WARNING: findings-metadata --commit-people failed (continuing)' unless st.success?
+
+      prefix = "#{@workspace_dir}/"
+      paths = out.scan(/^findings-metadata: wrote (.+)$/).flatten.select { |p| p.start_with?(prefix) }
+      commit(paths.map { |p| p.delete_prefix(prefix) }, 'review(commits): people (runner)')
+    rescue StandardError => e
+      say "WARNING: findings-metadata --commit-people: #{e.message}"
     end
 
     def log_usage(rv, phase, status, result, agent: rv.agent, model: rv.agents.model(agent, phase))

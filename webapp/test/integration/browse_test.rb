@@ -35,6 +35,16 @@ class BrowseTest < ActionDispatch::IntegrationTest
     assert_select "td", { text: /pr5/, count: 0 }
   end
 
+  test "review header links authors to author search" do
+    get "/p/alpha/t/t1/v/2/f/00-overview.md"
+    assert_response :success
+    assert_select ".topic-head .authors a[href=?]", search_path(q: "Álvaro Herrera", in: "author"), text: "Álvaro Herrera"
+    assert_no_match(/alvherre@x\.org/, response.body)
+    get "/p/alpha/t/t1/v/1/f/00-overview.md"
+    assert_response :success
+    assert_no_match(/Authors:/, response.body)
+  end
+
   test "versions=all shows every version and marks toggle active" do
     get "/?versions=all"
     topics = css_select("table.reviews tbody tr td:nth-child(2) a").map(&:text)
@@ -55,6 +65,7 @@ class BrowseTest < ActionDispatch::IntegrationTest
   test "home renders with no indexed reviews" do
     Document.delete_all
     AgentCredit.delete_all
+    ReviewPerson.delete_all
     ReviewVersion.delete_all
     get "/"
     assert_response :success
@@ -116,6 +127,14 @@ class BrowseTest < ActionDispatch::IntegrationTest
     assert_response :not_found
   end
 
+  test "internal files are not served" do
+    File.write(File.join(@reviews_dir, "alpha/findings/t1/v2/metadata.json"), '{"participants":[{"email":"a@x"}]}')
+    get "/p/alpha/t/t1/v/2/f/metadata.json"
+    assert_response :not_found
+    get "/p/alpha/t/t1/v/2/f/metadata.json?raw=1"
+    assert_response :not_found
+  end
+
   test "requires login" do
     delete "/logout"
     get "/p/alpha/t/t1/v/2"
@@ -149,6 +168,57 @@ class BrowseTest < ActionDispatch::IntegrationTest
     assert_select ".side details.versions a.active", text: /v2/
     assert_select ".side details.versions a[href=?]", "/p/alpha/t/t1/v/1"
     assert_select ".crumbs a", text: "raw"
+  end
+
+  test "viewer tabs for docs and dirs, finding anchors out of toc" do
+    v2 = File.join(@reviews_dir, "alpha/findings/t1/v2")
+    File.write(File.join(v2, "05-summary.md"), <<~MD)
+      # Review Summary: t1 v2
+
+      **Important:** 1 finding
+      **Design verdict:** MECHANISM_DOUBT -- hmm
+
+      ## Findings
+
+      | # | ID | Finding |
+      |---|----|---------|
+      | 1 | F001 | [Leak](#f001) |
+
+      ## Important findings
+
+      ### 1. F001: Leak (new, reproduced)
+
+      text
+    MD
+    File.write(File.join(v2, "01-design-review.md"), "# Design\n")
+    File.write(File.join(v2, "assessment.md"), "x\n")
+    FileUtils.mkdir_p(File.join(v2, "findings"))
+    File.write(File.join(v2, "findings/F001.md"), "---\nid: F001\n---\nx\n")
+
+    get "/p/alpha/t/t1/v/2/f/05-summary.md"
+    assert_response :success
+    labels = css_select("nav.tabs a").map { |a| a.children.first.text.strip }
+    assert_equal ["Summary", "Overview", "Design review", "Code review", "Findings", "Tests", "Patches", "Codex"], labels
+    assert_select "nav.tabs a.active", text: "Summary"
+    assert_select "nav.tabs a", text: /Design review/ do
+      assert_select "span.verdict.verdict-bad", text: "mechanism doubt"
+    end
+    assert_select "nav.tabs a[href=?]", "/p/alpha/t/t1/v/2/f/findings/F001.md" do
+      assert_select "span.count", text: "1"
+    end
+    assert_select "article.markdown h3 a.anchor#f001"
+    assert_select "article.markdown td a[href='#f001']", text: "Leak"
+    assert_select ".side details.toc a[href='#f001']", count: 0
+    assert_select ".side details.toc a[href='#important-findings']"
+    assert_select ".side details.files details.subdir:not([open])", minimum: 3
+
+    get "/p/alpha/t/t1/v/2/f/findings/F001.md"
+    assert_select "nav.tabs a.active", text: /Findings/
+    assert_select ".side details.files details.subdir[open]", count: 1
+    assert_select ".side details.files details.subdir[open] a.active", text: /F001\.md/
+
+    get "/p/alpha/t/t1/v/1/f/00-overview.md"
+    assert_select "nav.tabs", count: 0
   end
 
   test "layout has theme toggle and app js" do
@@ -203,7 +273,7 @@ class BrowseTest < ActionDispatch::IntegrationTest
     assert_includes t1["class"], "row-bug"
     assert_includes t1.text, "1 BUG"
     assert_includes t1.text, "2 SUSP"
-    assert_includes t1.text, "2 to post"
+    refute_includes t1.text, "to post"
     refute_includes t1.text, "LIKELY"
     pr5 = css_select("table.reviews tbody tr").find { |tr| tr.text.include?("pr5") }
     assert_nil pr5["class"]
@@ -230,14 +300,18 @@ class BrowseTest < ActionDispatch::IntegrationTest
         { "phase" => "discovery-agy", "agent" => "agy", "model" => "gemini-4-neon", "status" => "ok",
           "quota" => { "group" => "Gemini Models", "before" => { "five_hour" => 1.0, "weekly" => 0.995 },
                        "after" => { "five_hour" => 0.93, "weekly" => 0.9912 } } },
-        { "phase" => "discovery-agy", "agent" => "agy", "status" => "skipped" },
+        { "phase" => "discovery-agy", "agent" => "agy", "status" => "skipped", "reason" => "triage minor" },
+        { "phase" => "discovery-codex", "agent" => "codex", "status" => "skipped",
+          "reason" => "refused: can't <review> this, it was flagged for possible risk" },
         { "phase" => "review", "agent" => "claude", "model" => "opus", "cost_usd" => 1.0, "status" => "ok" }
       ]
     ))
     get "/p/alpha/t/t1/v/2/f/00-overview.md"
     assert_select ".side details.usage", text: /agents all \(claude, codex, agy\)/
     assert_select ".side details.usage li.phase", text: /discovery-agy agy gemini-4-neon - ok 5h 100->93%/
-    assert_select ".side details.usage li", text: "degraded: discovery-agy skipped"
+    assert_select ".side details.usage li", text: "degraded: discovery-agy, discovery-codex skipped"
+    assert_select ".side details.usage li.phase", text: /discovery-agy agy - - skipped \(triage minor\)/
+    assert_select ".side details.usage li.phase", text: /skipped \(refused: can't <review> this, it was \.\.\.\)/
   end
 
   test "usage block shows effort, token split and API estimate" do
@@ -263,6 +337,22 @@ class BrowseTest < ActionDispatch::IntegrationTest
     assert_select ".side details.usage li.est", text: "API estimate ~$8.56"
   end
 
+  test "HIDE_COST drops money from usage block" do
+    File.write(File.join(@reviews_dir, "alpha/findings/t1/v2/usage.json"), JSON.generate(
+      "phases" => [{ "phase" => "triage", "agent" => "claude", "model" => "haiku", "cost_usd" => 0.01, "status" => "ok",
+                     "tokens" => { "input" => 1000, "cache_read" => 0, "cache_write" => 0, "output" => 10 } }],
+      "total" => { "cost_usd" => 0.01, "tokens" => { "input" => 1000, "cache_read" => 0, "cache_write" => 0, "output" => 10 } }
+    ))
+    ENV["HIDE_COST"] = "1"
+    get "/p/alpha/t/t1/v/2/f/00-overview.md"
+    assert_select ".side details.usage li.phase", text: /\Atriage claude haiku ok/
+    assert_select ".side details.usage li.tokens"
+    assert_select ".side details.usage", text: /\$/, count: 0
+    assert_select "header.topbar a.nav[href='/costs']", count: 0
+  ensure
+    ENV.delete("HIDE_COST")
+  end
+
   test "found by tally and finding list in sidebar" do
     get "/p/alpha/t/t1/v/2/f/00-overview.md"
     assert_select ".side details.credits li", text: "found by: claude 1 · codex 2 · agy 0"
@@ -276,6 +366,17 @@ class BrowseTest < ActionDispatch::IntegrationTest
     get "/p/alpha/t/t1/v/1/f/00-overview.md"
     assert_response :success
     assert_select ".side details.credits", count: 0
+  end
+
+  test "markdown links finding ids to their pages" do
+    v2 = File.join(@reviews_dir, "alpha/findings/t1/v2")
+    FileUtils.mkdir_p(File.join(v2, "findings"))
+    File.write(File.join(v2, "findings/F001.md"), "---\nid: F001\n---\n\nbody\n")
+    File.write(File.join(v2, "05-summary.md"), "# Summary\n\n### 1. F001: Thing\n\nAlso F002.\n")
+    get "/p/alpha/t/t1/v/2/f/05-summary.md"
+    assert_response :success
+    assert_select "article.markdown h3 a[href=?]", "/p/alpha/t/t1/v/2/f/findings/F001.md", text: "F001"
+    assert_select "article.markdown a", text: "F002", count: 0
   end
 
   test "findings json hidden from files" do
@@ -303,7 +404,7 @@ class BrowseTest < ActionDispatch::IntegrationTest
     assert_select ".side details.usage", text: /validate codex - \$0\.23 failed/
     assert_select ".side details.usage li", text: "degraded"
     assert_select ".side details.usage", text: /agents both/
-    assert_select ".side details.files li.dir", text: /codex\//
+    assert_select ".side details.files summary.dir", text: /codex\//
     assert_select ".side details.files a", text: /02-code-review\.md/, minimum: 2
     get "/"
     t1 = css_select("table.reviews tbody tr").find { |tr| tr.text.include?("t1") }
@@ -342,6 +443,28 @@ test "dotted project and topic names route" do
   get "/p/gamma.next"
   assert_response :success
 end
+
+  test "commit reviews browse as their own project" do
+    ReviewsFixture.commit_change(@reviews_dir, "alpha/project.yaml", "name: alpha\ncommit_review:\n  command: alpha:x\n")
+    ReviewsFixture.commit_change(@reviews_dir, "alpha/findings/c0123abcdef/v1/00-commit-review.md", "# Commit c0123\n")
+    Indexer.new(root: ReviewsRoot.new(path: @reviews_dir)).run
+
+    get "/"
+    assert_select "nav.filters a", text: "alpha-commits"
+    assert_select "td a[href=?]", "/p/alpha-commits/t/c0123abcdef"
+    get "/p/alpha"
+    assert_select "td", { text: /c0123abcdef/, count: 0 }
+    get "/p/alpha-commits"
+    assert_response :success
+    assert_select "td", text: /c0123abcdef/
+    assert_select "td", { text: /\At1\z/, count: 0 }
+    get "/p/alpha-commits/t/c0123abcdef"
+    assert_redirected_to "/p/alpha-commits/t/c0123abcdef/v/1/f/00-commit-review.md"
+    follow_redirect!
+    assert_response :success
+    get "/p/alpha/t/c0123abcdef"
+    assert_response :not_found
+  end
 
   private
 

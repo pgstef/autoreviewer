@@ -1,5 +1,7 @@
 require 'zlib'
 
+require_relative 'triage'
+
 module ReviewRun
   module Agents
     NAMES = %w[claude codex agy].freeze
@@ -25,7 +27,7 @@ module ReviewRun
     end
 
     class Config
-      attr_reader :mode, :primary, :pool
+      attr_reader :mode, :primary, :pool, :discovery_on, :max_paused
 
       def self.from_project(config, route:)
         new((config || {})['review'] || {}, route)
@@ -42,7 +44,27 @@ module ReviewRun
         new(review, nil)
       end
 
+      # commit batches: commit_review.agents each review every batch, without it one run like single_run.
+      # Held like all with max_paused 0: waits for a short pause, goes on without a long-paused agent
+      def self.commits(config)
+        config ||= {}
+        list = config.dig('commit_review', 'agents')
+        return single_run(config) if list.nil?
+
+        unless list.is_a?(Array) && !list.empty? && (list.map(&:to_s) - NAMES).empty?
+          raise ConfigError, "commit_review.agents: expected a non-empty list of #{NAMES.join(', ')}"
+        end
+
+        review = config['review'] || {}
+        names = NAMES & list.map(&:to_s)
+        return new(review.merge('agent' => names.first), nil) if names.size == 1
+
+        new(review.merge('agent' => 'all', 'agents' => names, 'primary' => names.first, 'max_paused' => 0)
+                  .except('discovery_on'), nil)
+      end
+
       def initialize(review, route)
+        @review = review
         @mode = (review['agent'] || 'claude').to_s
         unless MODES.include?(@mode)
           raise ConfigError, "review.agent: unknown '#{@mode}' (expected #{MODES.join(', ')})"
@@ -61,10 +83,17 @@ module ReviewRun
         if multi? && route && !MULTI_ROUTES.include?(route)
           raise ConfigError, "review.agent: '#{@mode}' needs route #{MULTI_ROUTES.join(' or ')}, got '#{route}'"
         end
+        @discovery_on = load_discovery_on(review['discovery_on']) if multi?
+        @max_paused = multi? ? load_max_paused(review['max_paused']) : 0
       end
 
       def multi?
         MULTI.include?(@mode)
+      end
+
+      # same per-agent settings, mode one agent
+      def solo(agent)
+        Config.new(@review.merge('agent' => agent), nil)
       end
 
       def secondaries
@@ -99,6 +128,24 @@ module ReviewRun
 
         NAMES & names
       end
+
+      def load_discovery_on(list)
+        return nil if list.nil?
+
+        classes = Triage::MODEL_CLASSES
+        unless list.is_a?(Array) && (list.map(&:to_s) - classes).empty?
+          raise ConfigError, "review.discovery_on: expected a list of #{classes.join(', ')}"
+        end
+
+        list.map(&:to_s)
+      end
+
+      def load_max_paused(count)
+        return 0 if count.nil?
+        raise ConfigError, 'review.max_paused: expected an integer >= 0' unless count.is_a?(Integer) && count >= 0
+
+        count
+      end
     end
 
     def self.parity(topic, pool = BOTH_POOL)
@@ -113,11 +160,24 @@ module ReviewRun
       rotate(pool, start).rotate(-1).find { |a| !paused.call(a) } || start
     end
 
-    def self.held?(mode, pool, states)
+    # multi modes leave a paused agent out: a long pause always, a short one while
+    # no more than max_paused agents of the pool are paused; brief pauses do not count
+    def self.dropped?(agent, pool, states, max_paused)
+      s = states[agent] || :none
+      return s == :long unless s == :short
+
+      away(pool.map { |a| states[a] }) <= max_paused
+    end
+
+    def self.away(states)
+      states.count { |x| %i[short long].include?(x) }
+    end
+
+    def self.held?(mode, pool, states, max_paused = 0)
       s = pool.map { |a| states[a] || :none }
       case mode
       when 'alternate' then s.all? { |x| x != :none }
-      when *MULTI then s.include?(:short) || s.all?(:long)
+      when *MULTI then s.none?(:none) || s.include?(:brief) || (s.include?(:short) && away(s) > max_paused)
       else (states[mode] || :none) != :none
       end
     end

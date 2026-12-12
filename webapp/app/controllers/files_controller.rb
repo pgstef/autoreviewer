@@ -8,6 +8,8 @@ class FilesController < ApplicationController
                         &.topic(params[:topic])
                         &.version(params[:version]) or return head :not_found
     @file = version.file(params[:relpath]) or return head :not_found
+    return head :not_found if @file.internal?
+
     @version = version
 
     if @file.kind == "binary" || @file.size > Reviews::FindingsFile::MAX_TEXT_BYTES || params[:raw].present?
@@ -19,16 +21,26 @@ class FilesController < ApplicationController
     @meta = version.metadata
     @versions = version.topic.versions
     @files = version.display_files
+    @tabs = version.tabs(@files)
     prepare_content
   end
 
   private
 
+  def finding_url
+    ids = Dir.glob(File.join(@version.dir, "findings", "F*.md")).map { |p| File.basename(p, ".md") }.to_set
+    lambda do |id|
+      next unless ids.include?(id)
+
+      finding_file_path(@version.project_name, @version.topic_name, @version.number, "findings/#{id}.md")
+    end
+  end
+
   def prepare_content
     text = @file.read_text
     case @file.kind
     when "markdown"
-      @content_html, @toc = helpers.render_markdown(text)
+      @content_html, @toc = helpers.render_markdown(text, finding_url: finding_url)
     when "patch"
       @content_html = helpers.diff_html(text)
       @toc = helpers.diff_toc(text)

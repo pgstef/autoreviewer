@@ -1,6 +1,7 @@
 class ReviewVersion < ApplicationRecord
   has_many :documents, dependent: nil
   has_many :agent_credits, dependent: :delete_all
+  has_many :review_people, dependent: :delete_all
 
   scope :newest_first, -> { order(reviewed_at: :desc, project: :asc, topic: :asc, version: :desc) }
   scope :latest_per_topic, -> {

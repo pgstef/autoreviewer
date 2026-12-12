@@ -28,9 +28,3 @@ routes:
     prompt: 06-summary.md
     output: 05-summary.md
     shared: true
-  - name: reply
-    prompt: 07-reply.md
-    output: 06-reply-draft.md
-    skip_if:
-      file: 05-summary.md
-      match: "^\\*\\*Post:\\*\\* (nothing to post|moot)"

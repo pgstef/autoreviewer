@@ -11,6 +11,8 @@
 #   findings-metadata --backfill-titles                  # fetch missing titles into existing files
 #   findings-metadata --backfill-counts                  # findings.json from 03-review-validated.md
 #   findings-metadata --backfill-credits                 # findings/credits in findings.json, every version
+#   findings-metadata --backfill-people                  # authors/participants into metadata.json, all projects
+#   findings-metadata --commit-people --project <yaml>   # same, commit reviews of one project only
 
 require 'json'
 require 'yaml'
@@ -19,12 +21,14 @@ require 'open3'
 require 'net/http'
 require 'cgi'
 require_relative '../lib/review_run/credits'
+require_relative '../lib/review_run/people'
 
 class FindingsMetadata
-  def initialize(base_dir:, now: nil, http: nil)
+  def initialize(base_dir:, now: nil, http: nil, pause: nil)
     @base_dir = File.expand_path(base_dir)
     @now = now
     @http = http
+    @pause = pause || -> { sleep 0.5 }
   end
 
   def write_topic(project_yaml, topic)
@@ -38,6 +42,9 @@ class FindingsMetadata
     vdir = File.join(project_dir, 'findings', topic, "v#{version}")
     return warn_skip("#{topic}: findings dir #{vdir} missing") unless Dir.exist?(vdir)
 
+    existing = read_json(File.join(vdir, 'metadata.json'))
+    reviewed_at = parse_time(existing['reviewed_at']) || parse_time(now_iso)
+    sources['people'] = safe_people_for(project_dir, topic, vdir, version.to_i, reviewed_at)
     out = write_version_dir(vdir, project, topic, version.to_i, sources)
     write_credits(vdir)
     out
@@ -111,6 +118,81 @@ class FindingsMetadata
     end
     puts "backfill-credits: wrote #{count} findings files"
     count
+  end
+
+  def backfill_people(project_dir: nil, only: nil)
+    root = project_dir ? File.expand_path(project_dir) : File.join(@base_dir, '*')
+    written = []
+    Dir.glob(File.join(root, 'findings', '*', 'v*', 'metadata.json')).sort.each do |path|
+      vdir = File.dirname(path)
+      next unless File.basename(vdir) =~ /\Av(\d+)\z/
+
+      version = Regexp.last_match(1).to_i
+      topic = File.basename(File.dirname(vdir))
+      next if only && !topic.match?(only)
+
+      begin
+        data = JSON.parse(File.read(path))
+        next warn_skip("#{path}: metadata is not an object") unless data.is_a?(Hash)
+        next if data['authors'] && data['participants']
+
+        pdir = File.dirname(File.dirname(File.dirname(vdir)))
+        people = people_for(pdir, topic, vdir, version, parse_time(data['reviewed_at']))
+        next warn_skip("#{path}: people source unavailable for #{topic}") unless people
+
+        File.write(path, JSON.pretty_generate(canonical(data.merge(people))) + "\n")
+      rescue StandardError => e
+        next warn_skip("#{path}: #{e.class}: #{e.message}")
+      end
+      puts "findings-metadata: wrote #{path}"
+      written << path
+    end
+    puts "backfill-people: wrote #{written.size} metadata files"
+    written
+  end
+
+  def safe_people_for(*args)
+    people_for(*args)
+  rescue StandardError => e
+    warn "findings-metadata: people for #{args[1]}: #{e.class}: #{e.message}"
+    nil
+  end
+
+  # {'authors' =>, 'participants' =>}, nil when a needed source is unavailable
+  def people_for(project_dir, topic, vdir, version, reviewed_at)
+    if topic.match?(/\Ac\h+\z/)
+      commit_people(project_dir, topic, vdir)
+    elsif (text = pr_discussion(project_dir, topic, vdir))
+      authors, participants = ReviewRun::People.from_pr_discussion(text)
+      { 'authors' => authors, 'participants' => participants }
+    elsif topic =~ /\At(\d+)\z/
+      list_people(project_dir, topic, vdir, version, reviewed_at, Regexp.last_match(1))
+    else
+      { 'authors' => [], 'participants' => [] }
+    end
+  end
+
+  def fetch_messages(numeric)
+    @messages_cache ||= {}
+    return @messages_cache[numeric] if @messages_cache.key?(numeric)
+
+    @pause.call
+    body = fetch_raw("https://hackorum.dev/topics/#{numeric}/messages")
+    if body.is_a?(Hash)
+      target = body['location']
+      if (m = URI(target).path.match(%r{\A/topics/(\d+)/?\z}))
+        (@merged_topics ||= {})[numeric] = true
+        @pause.call
+        body = fetch_raw("https://hackorum.dev/topics/#{m[1]}/messages")
+      else
+        body = @http ? @http.call(target) : fetch_page(target)
+      end
+    end
+    body = nil unless body.is_a?(String)
+    messages = body && JSON.parse(body)['messages']
+    @messages_cache[numeric] = messages.is_a?(Array) ? messages : nil
+  rescue JSON::ParserError, TypeError
+    @messages_cache[numeric] = nil
   end
 
   SEVERITIES = %w[BUG LIKELY_BUG SUSPICIOUS RISKY NITPICK TYPO].freeze
@@ -268,11 +350,47 @@ class FindingsMetadata
 
   private
 
-  KEY_ORDER = %w[project topic version title source_url hackorum_url head_commit base_commit reviewed_at].freeze
+  KEY_ORDER = %w[project topic version title source_url hackorum_url head_commit base_commit reviewed_at authors participants].freeze
 
   def canonical(data)
     ordered = KEY_ORDER.each_with_object({}) { |k, h| h[k] = data[k] unless data[k].nil? }
     ordered.merge(data.reject { |k, _| KEY_ORDER.include?(k) })
+  end
+
+  def commit_people(project_dir, topic, vdir)
+    url = read_json(File.join(vdir, 'metadata.json'))['source_url'].to_s
+    sha = url[/[?&]id=(\h{7,40})/, 1] || topic[1..]
+    out, status = Open3.capture2('git', '-C', File.join(project_dir, 'master'), 'log', '-1',
+                                 '--format=%an%x00%ae%x00%B', sha, err: File::NULL)
+    return nil unless status.success?
+
+    name, email, body = out.split("\0", 3)
+    { 'authors' => ReviewRun::People.from_commit(name, email, body), 'participants' => [] }
+  end
+
+  def pr_discussion(project_dir, topic, vdir)
+    [File.join(vdir, 'discussion.txt'), File.join(project_dir, 'review', topic, 'discussion.txt')].each do |f|
+      text = File.file?(f) ? File.read(f, encoding: 'UTF-8').scrub : nil
+      return text if text&.start_with?('PR #')
+    end
+    nil
+  end
+
+  def list_people(project_dir, topic, vdir, version, reviewed_at, numeric)
+    hack = File.join(project_dir, 'review', topic, '.hackorum')
+    files = Dir.glob(File.join(vdir, 'patches', '*.patch')).sort
+    files = Dir.glob(File.join(hack, '*.patch')).sort if files.empty?
+    texts = files.map { |f| File.read(f, encoding: 'UTF-8').scrub }
+    mfile = File.join(hack, 'messages.json')
+    messages = File.file?(mfile) ? read_json(mfile)['messages'] : fetch_messages(numeric)
+    return nil unless messages.is_a?(Array)
+
+    people = ReviewRun::People
+    authors = if !people.hackorum_only?(texts) then people.from_patches(texts)
+              elsif @merged_topics&.key?(numeric) then []
+              else [people.poster(messages, version)].compact
+              end
+    { 'authors' => authors, 'participants' => people.from_messages(messages, reviewed_at) }
   end
 
   def fetch_title(url)
@@ -288,6 +406,20 @@ class FindingsMetadata
     title = CGI.unescapeHTML(CGI.unescapeHTML(m[1])).gsub(/\s+/, ' ').strip
     title = title.sub(/\APostgreSQL:\s*/, '').sub(/\s*-\s*Hackorum\z/, '')
     title.empty? ? nil : title
+  end
+
+  # body, {'location' => absolute url} for a redirect, or nil
+  def fetch_raw(url)
+    return @http.call(url) if @http
+
+    res = Net::HTTP.get_response(URI(url))
+    case res
+    when Net::HTTPRedirection then { 'location' => URI.join(url, res['location']).to_s }
+    when Net::HTTPSuccess then res.body
+    end
+  rescue StandardError => e
+    warn "findings-metadata: fetch failed #{url}: #{e.message}"
+    nil
   end
 
   def fetch_page(url, limit = 5)
@@ -315,7 +447,9 @@ class FindingsMetadata
       'hackorum_url' => sources['hackorum_url'] || existing['hackorum_url'],
       'head_commit' => sources['head_commit'] || existing['head_commit'],
       'base_commit' => sources['base_commit'] || existing['base_commit'],
-      'reviewed_at' => existing['reviewed_at'] || sources['reviewed_at'] || now_iso
+      'reviewed_at' => existing['reviewed_at'] || sources['reviewed_at'] || now_iso,
+      'authors' => sources.dig('people', 'authors') || existing['authors'],
+      'participants' => sources.dig('people', 'participants') || existing['participants']
     }.compact
     File.write(out, JSON.pretty_generate(data) + "\n")
     puts "findings-metadata: wrote #{out}"
@@ -376,6 +510,12 @@ class FindingsMetadata
     {}
   end
 
+  def parse_time(str)
+    str && Time.parse(str)
+  rescue ArgumentError, TypeError
+    nil
+  end
+
   def now_iso = (@now || Time.now).utc.iso8601
 
   def warn_skip(msg)
@@ -386,7 +526,14 @@ end
 
 if __FILE__ == $0
   base_dir = File.expand_path(ENV['WORKSPACE_DIR'] || File.expand_path('../workspace', __dir__))
-  if ARGV.include?('--backfill-credits')
+  if ARGV.include?('--backfill-people')
+    FindingsMetadata.new(base_dir: base_dir).backfill_people
+  elsif ARGV.include?('--commit-people')
+    idx = ARGV.index('--project')
+    abort 'usage: findings-metadata --commit-people --project <project.yaml>' unless idx && ARGV[idx + 1]
+    FindingsMetadata.new(base_dir: base_dir)
+                    .backfill_people(project_dir: File.dirname(File.expand_path(ARGV[idx + 1])), only: /\Ac\h+\z/)
+  elsif ARGV.include?('--backfill-credits')
     FindingsMetadata.new(base_dir: base_dir).backfill_credits
   elsif ARGV.include?('--backfill')
     FindingsMetadata.new(base_dir: base_dir).backfill
@@ -398,7 +545,7 @@ if __FILE__ == $0
     idx = ARGV.index('--project')
     unless idx && ARGV[idx + 1] && ARGV[idx + 2]
       abort 'usage: findings-metadata --project <project.yaml> <topic> | --backfill | --backfill-titles | ' \
-            '--backfill-counts | --backfill-credits'
+            '--backfill-counts | --backfill-credits | --backfill-people | --commit-people --project <project.yaml>'
     end
     exit 1 unless FindingsMetadata.new(base_dir: base_dir).write_topic(ARGV[idx + 1], ARGV[idx + 2])
   end

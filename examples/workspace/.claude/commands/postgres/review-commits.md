@@ -10,6 +10,10 @@ Run without stopping for user input.
 
 The range to review is: `$ARGUMENTS` (format `<from>..<to>`, exclusive of `<from>`, inclusive of `<to>`).
 
+You are reviewer `$AGENT`.
+Other reviewers may review the same range independently and write their own files next to yours.
+Do not read their review files; touch only your own files (named below), never theirs.
+
 ## Severity Definitions
 
 - **BUG** -- Almost certainly a bug.
@@ -46,9 +50,11 @@ The bar is: "would the reviewer send this to the mailing list?"
    Verify both shas exist: `git -C postgres/master cat-file -e <sha>^{commit}` for each -- if either fails, stop with an error (the master checkout may be stale; the poller refreshes it each cycle).
 2. List the commits, oldest first: `git -C postgres/master rev-list --reverse <from>..<to>`
    If empty: print `No commits in range <from>..<to>`, then stop.
-3. Ledger dedup: if `postgres/commit-reviews.log` exists, skip any commit whose full sha already appears on a `CLEAN` line.
-   Commits on `FLAGGED` lines are re-reviewed (their findings dir is rewritten in place).
-   If a re-reviewed commit now comes out CLEAN, remove its stale findings dir with `git rm -r postgres/findings/c<sha12>/` and include the removal in the batch commit.
+3. Ledger dedup: if `postgres/commit-reviews.log` exists, skip any commit whose full sha appears on a `CLEAN` line of reviewer `$AGENT`, or on an old line without a reviewer (see Ledger below: the word after the status is not one of `claude`, `codex`, `agy`).
+   Commits on your own `FLAGGED` lines are re-reviewed (your review file is rewritten in place).
+   If a re-reviewed commit now comes out CLEAN, withdraw your review: `git rm postgres/findings/c<sha12>/v1/00-commit-review-$AGENT.md`, plus `git rm -r postgres/findings/c<sha12>/v1/tests/$AGENT/` if it exists.
+   If no other `00-commit-review*.md` is left in that dir, `git rm -r postgres/findings/c<sha12>/` instead.
+   Include the removal in the batch commit.
 
 ## PostgreSQL Review Context
 
@@ -109,9 +115,10 @@ Always stop the server and remove `$DATADIR` before moving on, even if the repro
 
 ## Output for each FLAGGED commit
 
-Create `postgres/findings/c<sha12>/v1/` where `<sha12>` is the first 12 characters of the full sha (always `v1` -- commits are immutable; a re-run overwrites `v1` in place).
+Create `postgres/findings/c<sha12>/v1/` where `<sha12>` is the first 12 characters of the full sha (always `v1` -- commits are immutable; a re-run overwrites your files in place).
+The dir may already exist with another reviewer's files.
 
-**`metadata.json`** (`<now>` = current UTC time, ISO 8601):
+**`metadata.json`** (only if missing -- another reviewer may have written it; `<now>` = current UTC time, ISO 8601):
 
 ```json
 {
@@ -124,10 +131,10 @@ Create `postgres/findings/c<sha12>/v1/` where `<sha12>` is the first 12 characte
 }
 ```
 
-**`00-commit-review.md`**:
+**`00-commit-review-$AGENT.md`**:
 
 ```markdown
-# Commit Review: <sha12>
+# Commit Review: <sha12> ($AGENT)
 
 **Commit:** <full sha>
 **Author:** <author name> -- <author date>
@@ -160,7 +167,7 @@ the validated call path and trigger scenario]
 test run results if a repro was executed]
 ```
 
-**`tests/`** -- repro scripts, if any were written (SQL preferred).
+**`tests/$AGENT/`** -- repro scripts, if any were written (SQL preferred).
 
 ## Ledger
 
@@ -169,17 +176,17 @@ Skipped commits are already there.
 Format:
 
 ```
-<UTC ISO 8601> <full sha> CLEAN|FLAGGED <commit subject>
+<UTC ISO 8601> <full sha> CLEAN|FLAGGED $AGENT <commit subject>
 ```
 
 ## Commit (only if anything was flagged or withdrawn)
 
 ```bash
 git add postgres/findings/c<sha12-1>/ [postgres/findings/c<sha12-2>/ ...]
-git commit -m "review(commits): flag <M> commit(s) from <from7>..<to7>"
+git commit -m "review(commits): $AGENT flag <M> commit(s) from <from7>..<to7>"
 ```
 
-If stale findings dirs were removed (re-reviewed FLAGGED commits now CLEAN), the `git rm` above already staged the removals; mention them in the message, e.g. `review(commits): flag <M>, withdraw <W> from <from7>..<to7>`.
+If you withdrew reviews (re-reviewed FLAGGED commits now CLEAN), the `git rm` above already staged the removals; mention them in the message, e.g. `review(commits): $AGENT flag <M>, withdraw <W> from <from7>..<to7>`.
 
 If nothing was flagged and nothing was removed, do NOT create a git commit -- the ledger is gitignored and is the only trace of a clean batch.
 

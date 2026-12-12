@@ -6,6 +6,8 @@ module ReviewRun
   # usage-limit pause flag shared by runners and the queue: {"until": iso8601, "by": window}
   class Pause
     LONG = 12 * 3600
+    # about to end: always waited for
+    BRIEF = 15 * 60
 
     attr_reader :path
 
@@ -28,7 +30,10 @@ module ReviewRun
         return :none
       end
 
-      t - now > LONG ? :long : :short
+      left = t - now
+      return :long if left > LONG
+
+      left > BRIEF ? :short : :brief
     end
 
     def set(until_time, by:)

@@ -12,16 +12,22 @@ module RenderHelper
   # empty a.anchor child, not the heading tag itself, so we read it back out
   # of the rendered html. Commonmarker's own highlighter is disabled — it
   # hardcodes inline styles for a single dark theme.
-  def render_markdown(text)
+  def render_markdown(text, finding_url: nil)
     html = Commonmarker.to_html(text, options: {
       extension: { table: true, strikethrough: true, autolink: true, header_ids: "" }
     }, plugins: { syntax_highlighter: nil })
     doc = Nokogiri::HTML5.fragment(html)
     toc = doc.css("h1, h2, h3").filter_map do |h|
-      id = h.at_css("a.anchor")&.[]("id")
-      { level: h.name[1].to_i, id: id, text: h.text.strip } if id
+      anchor = h.at_css("a.anchor") or next
+      finding = h.text.strip[FINDING_HEADING_RE, 1]
+      anchor["id"] = finding.downcase if finding
+      anchor["href"] = "##{anchor["id"]}" if finding && anchor["href"]
+      next unless anchor["id"]
+
+      { level: h.name[1].to_i, id: anchor["id"], text: h.text.strip, **(finding ? { finding: true } : {}) }
     end
     agent_badges(doc)
+    finding_links(doc, finding_url) if finding_url
     doc.css("pre[lang] > code").each do |code|
       highlighted = Reviews::Highlighter.html(code.text, code.parent["lang"]) or next
       code.inner_html = highlighted
@@ -44,6 +50,30 @@ module RenderHelper
       next if node.ancestors("code, pre").any?
 
       badge_text(node) { |t| (m = t.match(FOUND_BY_PAREN_RE)) ? [m.pre_match, m[0], m.post_match] : nil }
+    end
+  end
+
+  FINDING_ID_RE = /\bF\d{3,}\b/
+  FINDING_HEADING_RE = /\A\d+\.\s+(F\d{3,}):/
+
+  # finding ids (F001) in text or as a whole inline code span link to their finding page;
+  # finding_url returns nil for ids without one
+  def finding_links(doc, finding_url)
+    doc.css("code").each do |code|
+      next if code.parent.name == "pre" || code.ancestors("a").any?
+      next unless code.text.match?(/\A#{FINDING_ID_RE}\z/) && (url = finding_url.call(code.text))
+
+      code.wrap(%(<a href="#{ERB::Util.html_escape(url)}"></a>))
+    end
+    doc.xpath(".//text()").each do |node|
+      next unless node.text.match?(FINDING_ID_RE)
+      next if node.ancestors("a, code, pre").any?
+
+      esc = ERB::Util.html_escape(node.text).to_str
+      html = esc.gsub(FINDING_ID_RE) do |id|
+        (url = finding_url.call(id)) ? %(<a href="#{ERB::Util.html_escape(url)}">#{id}</a>) : id
+      end
+      node.replace(Nokogiri::HTML5.fragment(html)) if html != esc
     end
   end
 

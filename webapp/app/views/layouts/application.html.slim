@@ -18,9 +18,12 @@ html
     header.topbar
       = link_to "Reviews", root_path, class: "brand"
       = link_to "Files", public_dir_path([]), class: "nav"
-      = link_to "Costs", costs_path, class: "nav"
+      - if show_cost?
+        = link_to "Costs", costs_path, class: "nav"
       = form_with url: search_path, method: :get, class: "searchbox" do |f|
-        = f.text_field :q, value: params[:q], placeholder: "Search findings…", aria: { label: "Search findings" }
+        = f.text_field :q, value: params[:q], placeholder: search_placeholder(params[:in]), aria: { label: search_label(params[:in]) }
+        - if %w[text author participant].include?(params[:in])
+          = hidden_field_tag :in, params[:in], id: nil
       .right
         button#theme-toggle type="button" aria-label="Toggle theme"
           | 🌙

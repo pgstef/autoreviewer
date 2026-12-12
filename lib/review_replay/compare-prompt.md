@@ -10,7 +10,7 @@ In each, read `05-summary.md` (section "Postable points") and `03-review-validat
 
 If a directory has a `findings/` subdirectory (new format, no `03-review-validated.md`), its postable points are:
 
-- the `### N.` points of `05-summary.md`, section "Postable points";
+- the `### N.` points of `05-summary.md`, section "Important findings" ("Postable points" in older summaries);
 - the `findings/F*.md` files whose header has `post: POST` or `post: POST-MINOR` and `state: open` or `state: regressed`.
 
 Use the title of the finding file or summary point as the point title.

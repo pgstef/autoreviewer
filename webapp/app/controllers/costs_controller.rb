@@ -1,5 +1,7 @@
 class CostsController < ApplicationController
   def index
+    return head(:not_found) unless show_cost?
+
     scope = ReviewVersion.all
     scope = scope.where(project: params[:project]) if params[:project].present?
     scope = scope.where(route: params[:route]) if params[:route].present?

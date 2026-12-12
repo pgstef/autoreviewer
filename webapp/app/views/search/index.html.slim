@@ -1,12 +1,32 @@
 .page
   h1 Search
   - if @q.present?
-    p = "#{@hits.size} result(s) for “#{@q}”"
-    ul.results
-      - @hits.each do |hit|
-        - doc = hit[:document]
-        - rv = doc.review_version
-        li.hit
-          = link_to "#{rv.project}/#{rv.topic} v#{rv.version} — #{doc.relpath}",
-                    finding_file_path(rv.project, rv.topic, rv.version, doc.relpath)
-          p.snippet == snippet_html(hit[:snippet])
+    nav.filters
+      = link_to "titles", list_url("in" => nil), class: @mode == "title" ? "active" : nil
+      = link_to "authors", list_url("in" => "author"), class: @mode == "author" ? "active" : nil
+      = link_to "participants", list_url("in" => "participant"), class: @mode == "participant" ? "active" : nil
+      = link_to "finding text", list_url("in" => "text"), class: @text ? "active" : nil
+    - if @text
+      p = "#{@hits.size} result(s) for “#{@q}”"
+      ul.results
+        - @hits.each do |hit|
+          - doc = hit[:document]
+          - rv = doc.review_version
+          li.hit
+            = link_to "#{rv.project}/#{rv.topic} v#{rv.version} — #{doc.relpath}",
+                      finding_file_path(rv.project, rv.topic, rv.version, doc.relpath)
+            p.snippet == snippet_html(hit[:snippet])
+    - elsif @people && @too_short
+      p Type at least 3 characters.
+    - elsif @people
+      p = "#{@total_count} review(s) with #{@people} “#{@q}”"
+      = render "shared/version_toggle"
+      = render "shared/severity_filter"
+      = render "shared/review_table", reviews: @reviews
+      = render "shared/pager"
+    - else
+      p = "#{@total_count} review(s) with “#{@q}” in the title"
+      = render "shared/version_toggle"
+      = render "shared/severity_filter"
+      = render "shared/review_table", reviews: @reviews
+      = render "shared/pager"

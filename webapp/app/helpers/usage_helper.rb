@@ -19,6 +19,13 @@ module UsageHelper
     [ph["reasoning_tokens"], ph["thinking_tokens"]].find { |v| v.is_a?(Integer) }
   end
 
+  # a skipped phase says why
+  def phase_status(ph)
+    return ph["status"].to_s unless ph["status"] == "skipped" && ph["reason"].is_a?(String)
+
+    "skipped (#{ph["reason"].truncate(40)})"
+  end
+
   # reported cost, ~estimate from list prices, or -
   def phase_money(ph)
     return format("$%.2f", ph["cost_usd"]) if ph["cost_usd"].is_a?(Numeric)

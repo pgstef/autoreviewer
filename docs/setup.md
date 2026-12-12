@@ -38,6 +38,8 @@ Variables (see `.env.example` for the authoritative list):
   Also fill `webapp/config/access.yaml`.
 - `REINDEX_INTERVAL` - seconds between background reindex checks.
   Default 60.
+- `HIDE_COST` - `1` hides dollar amounts in the webapp: no Costs page, no cost in the usage block.
+  Tokens still shown.
 - `PROXY_NETWORK` - network name used by `compose.proxy.yaml`.
   Default `caddy`.
 
@@ -192,9 +194,9 @@ A failed phase stops the review, prints `FAILED: <reason>`, and opens a tmux win
 ### Logs and usage
 
 - `state/logs/<project>-<topic>-v<N>/<NN>-<phase>.jsonl` - the raw stream-json output of each phase session, appended on every run.
-  Commit reviews log to `state/logs/<project>-commits-<from>-<to>/commits.jsonl`.
+  Commit reviews log to `state/logs/<project>-commits-<from>-<to>/commits.jsonl` (`commits-<agent>.jsonl` with `commit_review.agents`).
   `bin/review-prune` removes log dirs untouched for `REVIEW_PRUNE_DAYS` days (see [Pruning](#pruning-old-builds-and-worktrees)).
-- `state/usage.log` - one JSON line per finished or limit-interrupted phase: time, project, topic, version, route, phase, agent, model, effort, status (`ok`, `failed`, `limit`), cost, tokens and `reasoning_tokens`.
+- `state/usage.log` - one JSON line per finished or limit-interrupted phase: time, project, topic, version, route, phase, agent, model, effort, status (`ok`, `failed`, `limit`; `skipped` for a long-limited commit review agent), cost, tokens and `reasoning_tokens`.
 - `<project>/findings/<topic>/vNN/usage.json` - committed with the findings: route, agent versions, per-phase agent, model, effort, tokens, cost and duration, and totals.
   Tokens are `input` (uncached), `cache_read`, `cache_write` and `output` for every agent; codex counts cached tokens in its input, the runner moves them to `cache_read`.
   Effort is what the runner passed to the agent, nil when none (and absent in reviews from before 2026-12-03).
@@ -229,7 +231,7 @@ Before starting a topic the queue holds it only when no agent can serve it, by t
 |---|---|
 | `claude` / `codex` / `agy` | that agent paused |
 | `alternate` | every agent of `agents` paused |
-| `all` / `both` | an agent of `agents` short-paused, or all of them long-paused |
+| `all` / `both` | every agent of `agents` paused, or one within 15 minutes of its reset, or one short-paused with more than `review.max_paused` of them paused (default 0) |
 
 Commit batches run once on one agent: `all` / `both` count as `alternate` over `agents`.
 A held entry keeps its place: the queue starts the first entry behind it that can run, and goes back to the held one once its pause ends.
@@ -321,7 +323,8 @@ A claude haiku call compares the old and new commit series and sets `class` to `
 `identical` skips the agents: the review is the previous one carried over.
 The result is `triage.json` in the version dir (`class`, `reason`, `changed_files`, `commits`, `model`, `fallback`), committed with the carry and reused on resume; the call is recorded in `usage.json` as phase `triage`.
 For `cosmetic`, `minor` and `major` the prompt's Scope step skips the design review and reviews only the changed code; `redesign` is a full review.
-Without a previous reviewed version, or when triage fails (`fallback` says why), the review is a full one.
+Without a previous reviewed version, or when triage fails (`fallback` says why), the review is a full one, not scoped to the changed code.
+With `review.discovery_on` the class also decides whether an `all` review gets its discovery passes; a failed triage does not get them (see [adding-a-project.md](adding-a-project.md#review-agent)).
 
 A reproducer is `tests/F<n>.sh`, executable bash, run without an agent:
 

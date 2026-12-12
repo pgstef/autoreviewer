@@ -5,6 +5,7 @@ require 'json'
 require 'open3'
 require 'stringio'
 require 'yaml'
+require 'digest'
 
 require_relative '../../lib/review_run/runner'
 require_relative '../../lib/review_run/finding'
@@ -16,7 +17,7 @@ class RunnerTest < Minitest::Test
   FAKE_AGY = File.join(ROOT, 'test', 'fixtures', 'review_run', 'fake-agy')
   CLI = File.join(ROOT, 'bin', 'review-run')
   ENV_KEYS = %w[FAKE_CLAUDE_PLAN FAKE_CLAUDE_CALLS REVIEW_DONE_FILE ANTHROPIC_API_KEY OPENAI_API_KEY CODEX_API_KEY
-                GEMINI_API_KEY FAKE_AGY_USAGE FAKE_AGY_CLEANED TMUX REVIEW_BIN].freeze
+                GEMINI_API_KEY FAKE_AGY_USAGE FAKE_AGY_CLEANED TMUX REVIEW_BIN STUB_COMMIT_PEOPLE].freeze
   API_WARNING = 'WARNING: ANTHROPIC_API_KEY is set; claude -p will bill the API key'.freeze
   OUT_REL = 'p/findings/t1/v2'.freeze
 
@@ -52,6 +53,16 @@ class RunnerTest < Minitest::Test
     File.write(stub, <<~RB)
       #!/usr/bin/env ruby
       require 'json'
+      require 'fileutils'
+      if ARGV.include?('--commit-people')
+        exit 0 unless ENV['STUB_COMMIT_PEOPLE'] == '1'
+        dir = File.join(File.dirname(ARGV[ARGV.index('--project') + 1]), 'findings', 'c1', 'v1')
+        FileUtils.mkdir_p(dir)
+        File.write(File.join(dir, 'metadata.json'), JSON.generate('authors' => []) + "\\n")
+        puts "findings-metadata: wrote \#{File.join(dir, 'metadata.json')}"
+        puts "findings-metadata: wrote /elsewhere/metadata.json"
+        exit 0
+      end
       dir = File.join(File.dirname(ARGV[1]), 'findings', ARGV[2], 'v2')
       File.write(File.join(dir, 'metadata.json'), JSON.generate('stub' => true) + "\\n")
     RB
@@ -483,6 +494,14 @@ class RunnerTest < Minitest::Test
     refute File.exist?(File.join(@ws, 'p', 'findings'))
   end
 
+  def test_commits_fill_people
+    setup_commits
+    ENV['STUB_COMMIT_PEOPLE'] = '1'
+    assert run_commits, output
+    assert_equal 'review(commits): people (runner)', git('log', '-1', '--format=%s').strip
+    assert_includes git('ls-files').split, 'p/findings/c1/v1/metadata.json'
+  end
+
   def commits_agent(review)
     setup_commits
     yaml = File.join(@ws, 'p', 'project.yaml')
@@ -503,6 +522,83 @@ class RunnerTest < Minitest::Test
     assert run_commits(clock: -> { NOW }), output
     assert_equal %w[agy], agents_of(calls)
     assert_equal %w[commits], calls.map { |c| c['phase'] }
+  end
+
+  def commits_each(review = { 'route' => 'findings', 'agent' => 'all', 'primary' => 'agy' })
+    commits_agent(review)
+    yaml = File.join(@ws, 'p', 'project.yaml')
+    cfg = YAML.safe_load_file(yaml)
+    cfg['commit_review']['agents'] = %w[agy claude]
+    File.write(yaml, YAML.dump(cfg))
+    File.write(File.join(@ws, '.claude', 'commands', 'ns', 'rev.md'), "Review $ARGUMENTS as $AGENT\n")
+  end
+
+  def prompt_sha(agent)
+    Digest::SHA256.hexdigest("Review #{RANGE} as #{agent}\n")
+  end
+
+  def test_commits_each_agent_reviews_batch
+    commits_each
+    assert run_commits, output
+    assert_equal %w[claude agy], agents_of(calls)
+    assert_equal [prompt_sha('agy')], calls.select { |c| c['agent'] == 'agy' }.map { |c| c['prompt_sha'] }
+    assert_equal [%w[claude opus ok], %w[agy gemini-4-neon ok]],
+                 usage_log.map { |e| e.values_at('agent', 'model', 'status') }
+    logs = File.join(@state, 'logs', 'p-commits-abcdef1-1234567')
+    assert_equal %w[commits-agy.jsonl commits-claude.jsonl], Dir.children(logs).sort
+  end
+
+  def test_commits_each_skips_long_limited_agent
+    commits_each
+    ReviewRun::Pause.for(@state, 'claude').set(NOW + 86_400, by: 'other')
+    assert run_commits(clock: -> { NOW }), output
+    assert_equal %w[agy], agents_of(calls)
+    assert_equal [%w[claude skipped], %w[agy ok]], usage_log.map { |e| e.values_at('agent', 'status') }
+    assert_includes output, 'claude long-limited until'
+  end
+
+  def test_commits_each_all_long_limited_fails
+    commits_each
+    ReviewRun::Pause.for(@state, 'claude').set(NOW + 86_400, by: 'other')
+    ReviewRun::Pause.for(@state, 'agy').set(NOW + 86_400, by: 'other')
+    refute run_commits(clock: -> { NOW }), output
+    assert_empty calls
+    assert_includes output, 'FAILED: every agent long-limited'
+  end
+
+  def test_commits_each_skips_agent_long_limited_mid_run
+    commits_each
+    plan('commits' => { 'limit_first' => true, 'limit_agent' => 'claude', 'limit_text' => LIMIT_TEXT,
+                        'limit_event' => LIMIT_EVENT.merge('resetsAt' => LIMIT_EPOCH + 86_400) })
+    assert run_commits(clock: -> { NOW }), output
+    assert_equal %w[claude agy], agents_of(calls)
+    assert_equal [%w[claude limit], %w[claude skipped], %w[agy ok]],
+                 usage_log.map { |e| e.values_at('agent', 'status') }
+    assert_empty @slept
+  end
+
+  def test_commits_each_waits_short_limit
+    commits_each
+    plan('commits' => { 'limit_first' => true, 'limit_agent' => 'claude', 'limit_text' => LIMIT_TEXT,
+                        'limit_event' => LIMIT_EVENT })
+    assert run_commits(clock: -> { NOW }), output
+    assert_equal %w[claude claude agy], agents_of(calls)
+    assert_equal [1120], @slept
+  end
+
+  def test_commits_each_failure_still_runs_others
+    commits_each
+    plan('commits' => { 'fail_text' => 'boom', 'fail_agent' => 'agy' })
+    refute run_commits, output
+    assert_equal %w[claude agy], agents_of(calls)
+    assert_equal [%w[claude ok], %w[agy failed]], usage_log.map { |e| e.values_at('agent', 'status') }
+    assert_match(/FAILED: agy: agy error/, output)
+  end
+
+  def test_commits_forced_agent_runs_once
+    commits_each
+    assert run_commits(agent: 'codex'), output
+    assert_equal %w[codex], agents_of(calls)
   end
 
   def test_commits_alternate_switches_on_limit
@@ -1443,6 +1539,97 @@ class RunnerTest < Minitest::Test
     assert_includes output, 'primary claude long-limited, review runs on codex'
   end
 
+  def test_max_paused_drops_short_paused_discovery
+    all_setup('max_paused' => 1)
+    ReviewRun::Pause.for(@state, 'codex').set(NOW + 3600, by: 'other')
+    assert run_topic(clock: -> { NOW }), output
+    assert_equal [%w[discovery-agy agy], %w[review claude]], phase_agents
+    assert_empty @slept
+    assert_equal [['discovery-codex', 'codex', 'skipped', 'usage limit'], ['discovery-agy', 'agy', 'ok', nil],
+                  ['review', 'claude', 'ok', nil]], usage_rows('reason')
+    assert_equal true, usage['degraded']
+    assert_includes output, 'codex limited until'
+  end
+
+  def test_max_paused_short_paused_primary_replaced
+    all_setup('max_paused' => 1)
+    ReviewRun::Pause.for(@state, 'claude').set(NOW + 3600, by: 'other')
+    assert run_topic(clock: -> { NOW }), output
+    assert_equal [%w[discovery-codex codex], %w[discovery-agy agy], %w[review codex]], phase_agents
+    assert_empty @slept
+    assert_equal true, usage['degraded']
+    assert_includes output, 'primary claude limited, review runs on codex'
+  end
+
+  def test_max_paused_limit_hit_in_discovery_drops
+    all_setup('max_paused' => 1)
+    both_plan('discovery-codex' => { 'write' => ['02-code-review.md'], 'limit_times' => 1,
+                                     'limit_text' => "You've hit your usage limit. Try again in 1 hour." })
+    assert run_topic(clock: -> { NOW }), output
+    assert_empty @slept
+    assert_equal [%w[discovery-codex codex limit], %w[discovery-codex codex skipped], %w[discovery-agy agy ok],
+                  %w[review claude ok]], usage_rows
+    assert_equal true, usage['degraded']
+  end
+
+  def test_max_paused_limit_hit_in_review_hands_over
+    all_setup('max_paused' => 1)
+    both_plan('review' => { 'write' => ['05-summary.md'], 'limit_times' => 1, 'limit_agent' => 'claude',
+                            'limit_event' => LIMIT_EVENT })
+    assert run_topic(clock: -> { NOW }), output
+    assert_empty @slept
+    assert_equal [%w[discovery-codex codex], %w[discovery-agy agy], %w[review claude], %w[review codex]], phase_agents
+    assert_equal true, usage['degraded']
+  end
+
+  def test_max_paused_over_allowance_waits
+    all_setup('max_paused' => 1)
+    ReviewRun::Pause.for(@state, 'agy').set(NOW + (3 * 86_400), by: 'other')
+    both_plan('discovery-codex' => { 'write' => ['02-code-review.md'], 'limit_times' => 1,
+                                     'limit_text' => "You've hit your usage limit. Try again in 1 hour." })
+    assert run_topic(clock: -> { NOW }), output
+    assert_equal [3720], @slept
+    assert_equal [%w[discovery-codex codex limit], %w[discovery-codex codex ok], %w[discovery-agy agy skipped],
+                  %w[review claude ok]], usage_rows
+  end
+
+  def test_max_paused_single_agent_pool_waits
+    all_setup('max_paused' => 1, 'agents' => %w[claude])
+    both_plan('review' => { 'write' => ['05-summary.md'], 'limit_times' => 1, 'limit_event' => LIMIT_EVENT })
+    assert run_topic(clock: -> { NOW }), output
+    assert_equal [1120], @slept
+    assert_equal [%w[review claude], %w[review claude]], phase_agents
+  end
+
+  def test_max_paused_brief_pause_of_primary_is_waited_for
+    all_setup('primary' => 'agy', 'max_paused' => 1)
+    agy_usage
+    both_plan('review' => { 'write' => ['05-summary.md'], 'limit_times' => 1, 'limit_agent' => 'agy',
+                            'limit_text' => 'CAPACITY_EXHAUSTED: 429 try again' })
+    assert run_topic(clock: -> { NOW }), output
+    assert_equal [300], @slept
+    assert_equal [%w[discovery-claude claude], %w[discovery-codex codex], %w[review agy], %w[review agy]], phase_agents
+    refute usage.key?('degraded')
+  end
+
+  def test_max_paused_expired_pause_agent_used_again
+    all_setup('max_paused' => 1)
+    ReviewRun::Pause.for(@state, 'claude').set(NOW + 3600, by: 'other')
+    t = NOW
+    r = runner(clock: -> { t })
+    r.define_singleton_method(:run_session) do |rv, phase, prompt, log, usage|
+      ret = super(rv, phase, prompt, log, usage)
+      t += 7200 if phase.name == 'discovery-agy'
+      ret
+    end
+    ok = nil
+    capture_io { ok = r.run_topic(project: 'p', topic: 't1') }
+    assert ok, output
+    assert_equal [%w[discovery-codex codex], %w[discovery-agy agy], %w[review claude]], phase_agents
+    refute usage.key?('degraded')
+    assert_empty @slept
+  end
+
   def test_all_single_pool_runs_primary_only
     all_setup('agents' => %w[claude])
     assert run_topic, output
@@ -1978,7 +2165,7 @@ class RunnerTest < Minitest::Test
 
   def test_format2_finish_commits_review_files
     format2_setup(agent: 'claude', output: '05-summary.md')
-    files = %w[assessment.md 02-checks.md 06-reply-draft.md findings/F002.md tests/F002.sh tests/F002/a.sql]
+    files = %w[assessment.md 02-checks.md findings/F002.md tests/F002.sh tests/F002/a.sql]
     format2_plan('review' => { 'write' => files, 'commit' => false })
     assert run_topic, output
     assert_equal '', dirty('p/findings')
@@ -2320,5 +2507,161 @@ class RunnerTest < Minitest::Test
                YAML.dump('name' => 'p', 'review' => { 'phases' => 'p', 'route' => 'findings', 'agent' => 'claude',
                                                       'triage' => false }))
     git('commit', '-q', '-am', 'no triage')
+  end
+
+  def add_discovery_on(list, extra = {})
+    path = File.join(@ws, 'p', 'project.yaml')
+    project = YAML.safe_load_file(path)
+    project['review'].merge!({ 'discovery_on' => list }.merge(extra))
+    File.write(path, YAML.dump(project))
+    git('commit', '-q', '-am', 'discovery_on')
+  end
+
+  def discovery_on_setup(list, extra = {})
+    triage_setup(changed: true)
+    add_discovery_on(list, extra)
+  end
+
+  def triage_class(cls)
+    triage_plan('commits' => { 'text' => %({"class": "#{cls}", "reason": "r", "changed_files": []}) })
+  end
+
+  def test_discovery_on_small_change_runs_primary_alone
+    discovery_on_setup(%w[major redesign])
+    triage_class('minor')
+    ok, prompts = run_with_prompts
+    assert ok, output
+    assert_equal %w[commits review], calls.map { |c| c['phase'] }
+    refute_includes prompts.last, 'already ran a discovery pass'
+    assert_equal [['triage', 'claude', 'ok', nil], ['discovery-codex', 'codex', 'skipped', 'triage minor'],
+                  ['review', 'claude', 'ok', nil]], usage_rows('reason')
+    refute usage.key?('degraded')
+    assert_includes output, 'triage minor: discovery skipped'
+    assert_equal '', dirty('p/findings')
+
+    assert run_topic, output
+    assert_equal 2, calls.size
+    assert_equal 3, usage['phases'].size
+  end
+
+  def test_discovery_on_rerun_of_finished_review_leaves_usage_alone
+    discovery_on_setup(%w[major redesign])
+    triage_class('minor')
+    assert run_topic, output
+    u = usage
+    u['claude_version'] = '1.0.0'
+    File.write(outdir('usage.json'), JSON.pretty_generate(u) + "\n")
+    git('commit', '-q', '-am', 'older claude wrote it')
+    assert run_topic, output
+    assert_equal '', dirty('p/findings')
+    assert_equal '1.0.0', usage['claude_version']
+  end
+
+  def test_discovery_on_finished_review_gets_no_skip_rows
+    triage_setup(changed: true, agent: 'claude')
+    triage_class('minor')
+    assert run_topic, output
+    rows = usage_rows
+    add_discovery_on(%w[major redesign], 'agent' => 'both')
+    head = git('rev-parse', 'HEAD').strip
+    assert run_topic, output
+    assert_equal rows, usage_rows
+    assert_equal head, git('rev-parse', 'HEAD').strip
+  end
+
+  def test_discovery_on_listed_class_runs_discovery
+    discovery_on_setup(%w[major redesign])
+    triage_class('major')
+    assert run_topic, output
+    assert_equal %w[commits discovery-codex review], calls.map { |c| c['phase'] }
+  end
+
+  def test_discovery_on_empty_list_skips_redesign
+    discovery_on_setup([])
+    triage_class('redesign')
+    assert run_topic, output
+    assert_equal %w[commits review], calls.map { |c| c['phase'] }
+    assert_equal 'triage redesign', usage['phases'][1]['reason']
+  end
+
+  def test_discovery_on_fallback_runs_primary_alone
+    discovery_on_setup(%w[major redesign])
+    triage_plan('commits' => { 'text' => 'no json here' })
+    assert run_topic, output
+    assert_equal [%w[triage claude failed], %w[discovery-codex codex skipped], %w[review claude ok]], usage_rows
+    assert_equal 'triage fallback', usage['phases'][1]['reason']
+  end
+
+  def test_discovery_on_no_triage_result_runs_primary_alone
+    format2_setup
+    add_discovery_on(%w[major redesign])
+    assert run_topic, output
+    assert_equal [['discovery-codex', 'codex', 'skipped', 'no triage'], ['review', 'claude', 'ok', nil]],
+                 usage_rows('reason')
+  end
+
+  def test_discovery_on_first_version_runs_discovery
+    discovery_on_setup(%w[major redesign])
+    git('rm', '-rq', 'p/findings/t1/v1')
+    git('commit', '-q', '-m', 'no previous version')
+    assert run_topic, output
+    assert_equal %w[discovery-codex review], calls.map { |c| c['phase'] }
+  end
+
+  def test_discovery_on_review_begun_with_discovery_keeps_it
+    discovery_on_setup(%w[major redesign])
+    FileUtils.mkdir_p(outdir)
+    File.write(outdir('usage.json'), JSON.generate('phases' => [
+                                                     { 'phase' => 'discovery-codex', 'agent' => 'codex', 'status' => 'ok' }
+                                                   ]))
+    ok, prompts = run_with_prompts
+    assert ok, output
+    assert_equal %w[review], calls.map { |c| c['phase'] }
+    assert_includes prompts.last, ReviewRun::Prompt.primary_note_v2(['codex'])
+    assert_equal [%w[discovery-codex codex ok], %w[review claude ok]], usage_rows
+  end
+
+  def test_discovery_on_pending_discovery_try_reruns_it
+    format2_setup
+    r = runner
+    r.define_singleton_method(:run_session) do |rv, phase, prompt, log, usage|
+      super(rv, phase, prompt, log, usage)
+      raise Interrupt
+    end
+    assert_raises(Interrupt) { capture_io { r.run_topic(project: 'p', topic: 't1') } }
+    assert usage['discovery_base']
+    add_discovery_on(%w[major redesign])
+    assert run_topic, output
+    assert_equal %w[discovery-codex discovery-codex review], calls.map { |c| c['phase'] }
+    refute usage.key?('discovery_base')
+  end
+
+  def test_discovery_on_primary_long_limited_runs_alone_on_next
+    discovery_on_setup(%w[major redesign])
+    triage_class('minor')
+    ReviewRun::Pause.for(@state, 'claude').set(Time.now + (3 * 86_400), by: 'other')
+    assert run_topic, output
+    assert_equal [%w[review codex]], phase_agents
+    assert_equal true, usage['degraded']
+    assert_equal 'triage fallback', usage['phases'].find { |p| p['phase'] == 'discovery-codex' }['reason']
+  end
+
+  def test_discovery_on_inert_on_format1
+    both_setup('discovery_on' => %w[major])
+    prev_usage('claude')
+    assert run_topic, output
+    assert_equal [%w[discovery-codex codex], %w[review claude]], phase_agents
+  end
+
+  def test_discovery_on_inert_with_triage_off
+    discovery_on_setup(%w[major redesign], 'triage' => false)
+    assert run_topic, output
+    assert_equal %w[discovery-codex review], calls.map { |c| c['phase'] }
+  end
+
+  def test_discovery_on_inert_in_replay
+    discovery_on_setup(%w[major redesign])
+    assert run_topic(replay: true), output
+    assert_equal %w[discovery-codex review], calls.map { |c| c['phase'] }
   end
 end

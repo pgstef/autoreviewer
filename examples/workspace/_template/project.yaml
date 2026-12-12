@@ -32,6 +32,8 @@ review:
   route: single
   # agent: all              # claude (default), codex, agy, alternate or all; see docs/adding-a-project.md
   # agents: [claude, agy]   # alternate/all: the agents taking part, default all three
+  # discovery_on: [major, redesign]  # all, format 2 route: triage classes that get the discovery passes, default every review
+  # max_paused: 1           # all: go on without this many paused agents, default 0
 
 # Optional: auto-poll open PRs for this project while review-queue runs.
 # Only meaningful for GitHub-PR projects (those with a `source: owner/repo`).

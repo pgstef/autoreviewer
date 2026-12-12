@@ -6,11 +6,17 @@
         = @version.project_name
         - if @meta["title"]
           = " · #{@meta["title"]}"
-    - if @toc.any?
+      - authors = author_names(@meta)
+      - if authors.any?
+        small.authors
+          | Authors: 
+          = safe_join(authors.map { |n| link_to(n, search_path(q: n, in: "author")) }, ", ")
+    - toc = @toc.reject { |e| e[:finding] }
+    - if toc.any?
       details.toc[open data-key="sections"]
         summary Sections
         ul
-          - @toc.each do |e|
+          - toc.each do |e|
             li = link_to e[:text], "##{e[:id]}", class: "lvl#{e[:level]}"
     details.files[open data-key="files"]
       summary = "Files — v#{@version.number}"
@@ -19,9 +25,13 @@
         - top.each do |f|
           li = link_to "#{file_icon(f.kind)} #{f.relpath}", finding_file_path(@version.project_name, @version.topic_name, @version.number, f.relpath), class: ("active" if f.relpath == @file.relpath)
         - nested.group_by { |f| File.dirname(f.relpath) }.sort.each do |dir, fs|
-          li.dir = "📁 #{dir}/"
-          - fs.each do |f|
-            li.indent = link_to "#{file_icon(f.kind)} #{File.basename(f.relpath)}", finding_file_path(@version.project_name, @version.topic_name, @version.number, f.relpath), class: ("active" if f.relpath == @file.relpath)
+          - here = fs.any? { |f| f.relpath == @file.relpath }
+          li
+            details.subdir open=here
+              summary.dir = "📁 #{dir}/ (#{fs.size})"
+              ul
+                - fs.each do |f|
+                  li.indent = link_to "#{file_icon(f.kind)} #{File.basename(f.relpath)}", finding_file_path(@version.project_name, @version.topic_name, @version.number, f.relpath), class: ("active" if f.relpath == @file.relpath)
     - usage = @version.usage
     - if usage.any?
       details.usage[open data-key="usage"]
@@ -37,11 +47,12 @@
             - skipped = Array(usage["phases"]).grep(Hash).select { |ph| ph["status"] == "skipped" }.map { |ph| ph["phase"] }.uniq
             li = skipped.any? ? "degraded: #{skipped.join(", ")} skipped" : "degraded"
           - phases = Array(usage["phases"]).grep(Hash)
-          - if total["cost_usd"].is_a?(Numeric)
-            li = "total #{format("$%.2f", total["cost_usd"])}"
-          - est = UsageEstimate.total(usage)
-          - if est && !(total["cost_usd"].is_a?(Numeric) && (est - total["cost_usd"]).abs < 0.005)
-            li.est title="claude reported, others at API list prices" = "API estimate ~#{format("$%.2f", est)}"
+          - if show_cost?
+            - if total["cost_usd"].is_a?(Numeric)
+              li = "total #{format("$%.2f", total["cost_usd"])}"
+            - est = UsageEstimate.total(usage)
+            - if est && !(total["cost_usd"].is_a?(Numeric) && (est - total["cost_usd"]).abs < 0.005)
+              li.est title="claude reported, others at API list prices" = "API estimate ~#{format("$%.2f", est)}"
           - if total["tokens"].is_a?(Hash)
             - reasoning = phases.filter_map { |ph| phase_reasoning(ph) }.sum
             li.tokens = "#{number_with_delimiter(total["tokens"].values.grep(Integer).sum)} tokens: #{token_split(total["tokens"], reasoning)}"
@@ -51,7 +62,8 @@
             - quota = q5.all?(Numeric) ? " 5h #{q5.map { |x| format("%g", (x * 100).round(1)) }.join("->")}%" : ""
             - effort = ph["effort"].is_a?(String) ? " #{ph["effort"]}" : ""
             li.phase
-              = "#{ph["phase"]} #{ph["agent"].is_a?(String) ? "#{ph["agent"]} " : ""}#{ph["model"] || "-"}#{effort} #{phase_money(ph)} #{ph["status"]}#{quota}"
+              - money = show_cost? ? " #{phase_money(ph)}" : ""
+              = "#{ph["phase"]} #{ph["agent"].is_a?(String) ? "#{ph["agent"]} " : ""}#{ph["model"] || "-"}#{effort}#{money} #{phase_status(ph)}#{quota}"
               - if ph["tokens"].is_a?(Hash) && UsageEstimate.tokens(ph["tokens"]).values.sum > 0
                 br
                 span.dim.tokens = token_split(ph["tokens"], phase_reasoning(ph))
@@ -97,6 +109,16 @@
       - if (u = safe_url(@meta["hackorum_url"]))
         span.sep ·
         = link_to "hackorum ↗", u
+    - if @tabs.size > 1
+      nav.tabs
+        - @tabs.each do |t|
+          - active = t.dir ? @file.relpath.start_with?("#{t.dir}/") : t.relpath == @file.relpath
+          = link_to finding_file_path(@version.project_name, @version.topic_name, @version.number, t.relpath), class: ("active" if active) do
+            = t.label
+            - if t.count
+              span.count = t.count
+            - if t.relpath.include?("design-review") && (v = design_verdict_badge(@version.design_verdict))
+              = v
     - case @file.kind
     - when "markdown"
       article.markdown == @content_html

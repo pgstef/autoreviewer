@@ -18,7 +18,14 @@ FOREIGN KEY ("review_version_id")
   REFERENCES "review_versions" ("id")
 );
 CREATE UNIQUE INDEX "index_agent_credits_on_review_version_id_and_agent" ON "agent_credits" ("review_version_id", "agent") /*application='Webapp'*/;
+CREATE TABLE "review_people" ("id" integer PRIMARY KEY AUTOINCREMENT NOT NULL, "review_version_id" integer NOT NULL, "role" varchar NOT NULL, "name" varchar NOT NULL, "email" varchar, "name_key" varchar NOT NULL, "email_key" varchar, CONSTRAINT "fk_rails_5a4b7c1e2d"
+FOREIGN KEY ("review_version_id")
+  REFERENCES "review_versions" ("id")
+);
+CREATE INDEX "index_review_people_on_review_version_id" ON "review_people" ("review_version_id") /*application='Webapp'*/;
 INSERT INTO "schema_migrations" (version) VALUES
+('20261210120000'),
+('20261209120000'),
 ('20261203120000'),
 ('20261129120000'),
 ('20261120120000'),

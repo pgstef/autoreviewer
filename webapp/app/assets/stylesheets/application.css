@@ -160,6 +160,9 @@ html[data-theme="dark"] .alert { color: #f08c7d; }
 .side .toc a.lvl2 { padding-left: calc(var(--pad) + 1rem); }
 .side .toc a.lvl3 { padding-left: calc(var(--pad) + 2rem); }
 .side .dir { color: var(--text-dim); padding: .22rem var(--pad); }
+.side details.subdir { margin: 0; }
+.side details.subdir > summary { font: inherit; letter-spacing: 0; text-transform: none; }
+.side details.subdir > ul { margin: 0; }
 .side li.indent a { padding-left: calc(var(--pad) + 1.1rem); }
 .side .badge { font-size: .68rem; font-weight: 700; color: var(--accent-text);
                background: var(--accent); border-radius: 99px; padding: .05rem .45rem; }
@@ -167,6 +170,20 @@ html[data-theme="dark"] .alert { color: #f08c7d; }
 .main { flex: 1; min-width: 0; padding: 1.3rem 2rem; }
 .crumbs { color: var(--text-dim); font-size: .82rem; margin-bottom: 1rem; }
 .crumbs .sep { margin: 0 .35rem; opacity: .6; }
+nav.tabs { display: flex; flex-wrap: wrap; gap: .25rem; margin: -.3rem 0 1.2rem;
+           border-bottom: 1px solid var(--border); }
+nav.tabs a { display: inline-flex; align-items: center; gap: .4rem; padding: .35rem .8rem;
+             margin-bottom: -1px; color: var(--text-dim); font-size: .88rem;
+             border: 1px solid transparent; border-radius: var(--radius) var(--radius) 0 0; }
+nav.tabs a:hover { color: var(--text); background: var(--bg-hover); text-decoration: none; }
+nav.tabs a.active { color: var(--active-text); background: var(--bg); font-weight: 600;
+                    border-color: var(--border); border-bottom-color: var(--bg); }
+nav.tabs .count { font-size: .72rem; color: var(--text-dim); background: var(--bg-panel);
+                  border-radius: 99px; padding: 0 .45rem; }
+.verdict { font-size: .7rem; font-weight: 700; border-radius: 99px; padding: .05rem .5rem;
+           color: var(--bg); text-transform: uppercase; letter-spacing: .03em; }
+.verdict-bad { background: var(--sev-bug); }
+.verdict-warn { background: var(--sev-likely); }
 
 /* ---------- markdown ---------- */
 article.markdown h1 { font-size: 1.55rem; margin: .2rem 0 .6rem; }

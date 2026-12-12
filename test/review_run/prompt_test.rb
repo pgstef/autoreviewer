@@ -186,4 +186,13 @@ class PromptTest < Minitest::Test
       assert_equal "review abc123\n", out
     end
   end
+
+  def test_render_command_agent
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'c.md')
+      File.write(path, "review $ARGUMENTS as $AGENT\n")
+      assert_equal "review a..b as agy\n", ReviewRun::Prompt.render_command(path: path, args: 'a..b', agent: 'agy')
+      assert_equal "review a..b as $AGENT\n", ReviewRun::Prompt.render_command(path: path, args: 'a..b')
+    end
+  end
 end

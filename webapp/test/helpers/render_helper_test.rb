@@ -75,4 +75,17 @@ class RenderHelperTest < ActionView::TestCase
     assert_includes html, "second reviewer"
     assert_includes html, "claude wrote this"
   end
+
+  test "render_markdown links finding ids that have a page" do
+    url = ->(id) { %w[F001 F003].include?(id) ? "/f/#{id}?a=1&b=2" : nil }
+    md = "### 1. F001: Title\n\nSee F003, F002 and `F001`.\n\n`F001 x`\n\n```\nF001\n```\n"
+    html, toc = render_markdown(md, finding_url: url)
+    assert_includes html, %(<a href="/f/F001?a=1&amp;b=2">F001</a>: Title)
+    assert_includes html, %(See <a href="/f/F003?a=1&amp;b=2">F003</a>, F002 and <a href="/f/F001?a=1&amp;b=2"><code>F001</code></a>.)
+    assert_includes html, "<code>F001 x</code>"
+    assert_includes html, "<pre><code>F001\n</code></pre>"
+    assert_equal "1. F001: Title", toc.first[:text]
+    plain, = render_markdown(md)
+    refute_includes plain, "<a href=\"/f/"
+  end
 end

@@ -2,5 +2,7 @@
   "project": "alpha", "topic": "t1", "version": 2,
   "title": "Fix qual pushdown",
   "source_url": "https://example.org/thread",
-  "reviewed_at": "2026-06-01T10:00:00Z"
+  "reviewed_at": "2026-06-01T10:00:00Z",
+  "authors": [{"name": "Álvaro Herrera", "email": "alvherre@x.org"}],
+  "participants": [{"name": "Bob Reviewer", "email": "bob@x.org"}, {"name": "Álvaro Herrera", "email": "alvherre@x.org"}]
 }

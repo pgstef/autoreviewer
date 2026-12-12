@@ -55,6 +55,14 @@ class PauseTest < Minitest::Test
     assert_equal File.join(@dir, 'paused-codex'), ReviewRun::Pause.for(@dir, 'codex').path
   end
 
+  def test_brief_threshold
+    @pause.set(@now + 15 * 60, by: 'w')
+    assert_equal :brief, @pause.state(@now)
+    assert_equal :short, @pause.state(@now - 1)
+    refute @pause.long?(@now)
+    assert @pause.active?(@now)
+  end
+
   def test_long_threshold
     p = ReviewRun::Pause.for(@dir, 'codex')
     p.set(@now + 12 * 3600, by: 'w')

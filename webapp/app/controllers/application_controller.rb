@@ -7,11 +7,13 @@ class ApplicationController < ActionController::Base
   before_action :require_login
   before_action :reindex_fallback
 
-  helper_method :current_email
+  helper_method :current_email, :show_cost?
 
   private
 
   def current_email = session[:email]
+
+  def show_cost? = ENV["HIDE_COST"] != "1"
 
   def require_login
     reset_session if ENV["AUTH_MODE"] != "none" && session[:email] == "local@localhost"

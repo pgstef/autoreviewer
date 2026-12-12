@@ -85,7 +85,7 @@ class ReviewQueue
   def held?(line, now = Time.now)
     states = pause_states(now)
     agents = line_agents(line)
-    if agents && ReviewRun::Agents.held?(agents.mode, agents.pool, states)
+    if agents && ReviewRun::Agents.held?(agents.mode, agents.pool, states, agents.max_paused)
       agent, t = agents.pool.select { |a| states[a] != :none }.map { |a| [a, @pauses[a].until_time] }
                        .select { |_, u| u }.min_by { |_, u| u }
       if agent
@@ -127,7 +127,7 @@ class ReviewQueue
     project, kind, = parse_entry(line)
     return nil if kind == :invalid
     config, = load_project(project)
-    return ReviewRun::Agents::Config.single_run(config) if kind == :commits
+    return ReviewRun::Agents::Config.commits(config) if kind == :commits
 
     review = (config || {})['review'] || {}
     ReviewRun::Agents::Config.from_project(config, route: (review['route'] || 'full').to_s)

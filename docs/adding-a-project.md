@@ -24,6 +24,8 @@ review:
   agent: claude                # optional; claude (default), codex, agy, alternate, all or both (see Review agent)
   agents: [claude, agy]        # optional; alternate/all only: the agents taking part, default all three
   primary: claude              # optional; all/both only: the agent that validates and summarizes
+  discovery_on: [major, redesign] # optional; all/both only: triage classes that get the discovery passes, default every review
+  max_paused: 1                # optional; all/both only: go on without this many paused agents, default 0
   repro_timeout: 300           # optional; seconds per finding reproducer in the runner pre-pass (format 2 routes), default 300
   max_changed_lines: 5000      # optional; skip topics with more changed lines (checked after ingest, before build); 0 = off
   triage: true                 # optional; format 2 routes: classify a later version against the previous one before the agents run, default true (see setup.md, Findings format)
@@ -81,11 +83,20 @@ An agy model name with an effort suffix (`gemini-4-neon-high`) gets no `--effort
 
 `all` needs a review prompt that writes every output under `$OUTDIR`, as the example commands do; an older prompt that hardcodes `findings/<topic>/vNN/` paths writes outside the subdir during discovery and fails the check below.
 
-However a discovery ends (done, failed, or skipped on a long limit), the runner checks the version dir: a change outside that discovery's `<agent>/` (committed since its first try started, staged or untracked) fails the review, naming the files.
+However a discovery ends (done, failed, or skipped on a limit), the runner checks the version dir: a change outside that discovery's `<agent>/` (committed since its first try started, staged or untracked) fails the review, naming the files.
 `metadata.json`, `usage.json` and the paths already uncommitted when the first try started are exempt, and nothing is reverted.
 The commit before the first try stays in `usage.json` as `discovery_base` until that discovery is done, with those paths as `discovery_dirty`, so a resumed discovery still catches what an earlier try wrote; remove or revert those files and commit before rerunning.
 A resumed review does not rerun a finished or skipped discovery, and a review whose route phase is already done runs no discovery (unless an earlier discovery try is pending, so its check still runs).
 `--agent` (below) runs a plain one-agent review, with no discovery.
+
+`discovery_on` keeps the discovery passes of `all` for big changes.
+It lists the triage classes (`cosmetic`, `minor`, `major`, `redesign`, see [setup.md](setup.md#findings-format)) that get them; the first reviewed version of a topic always does.
+A later version whose class is not in the list runs on the primary alone, and so does one whose triage fell back or gave no result.
+Triage runs on claude, so while claude is paused it falls back and later versions run on the primary alone.
+Its discovery phases are in `usage.json` as `skipped` with the reason (`triage minor`, `triage fallback`, `no triage`), and the review is not degraded.
+An empty list keeps discovery to first versions.
+Without triage (a format 1 route, `review.triage: false`, a replay) the key does nothing: every review gets the discovery passes.
+A review that already ran a discovery keeps the rest of them on resume.
 
 A usage limit is short when its reset is within 12 hours, long when it is further out:
 
@@ -93,13 +104,20 @@ A usage limit is short when its reset is within 12 hours, long when it is furthe
 |---|---|---|
 | `claude` / `codex` / `agy` | wait for the reset and retry | same, plus a tmux notice window naming the agent and the reset time |
 | `alternate` | the next agent takes over | the next agent takes over |
-| `all` / `both` | wait for the reset (keep every model) | degrade, below |
+| `all` / `both` | wait for the reset (keep every model), or degrade within `max_paused` | degrade, below |
 
-`all` on a long limit:
+`max_paused` lets `all` go on without short-limited agents too.
+A paused agent is dropped when its limit is long, or when no more than `max_paused` agents of `agents` are paused, short or long; a dropped agent is handled as on a long limit.
+With more of them paused a short-limited agent is waited for.
+A pause that ends within 15 minutes is always waited for and is not counted.
+The default 0 waits for every short limit.
+The count is taken when the agent is needed: before its phase, and again when it hits a limit during it.
 
-- discovery agent long-limited, before or during its discovery: that discovery is skipped and left out of the note; what a cut-short discovery wrote in the subdir is committed as the record.
-- primary long-limited: the first other agent of the list that is not long-limited runs the review phase; its own discovery is not fed back, the others are.
-- all long-limited: the runner waits for the earliest reset and goes on with that agent.
+`all` with a dropped agent (a long limit, or a short one within `max_paused`):
+
+- discovery agent dropped, before or during its discovery: that discovery is skipped and left out of the note; what a cut-short discovery wrote in the subdir is committed as the record.
+- primary dropped: the first other agent of the list that is not dropped runs the review phase; its own discovery is not fed back, the others are.
+- all dropped: the runner waits for the earliest reset and goes on with that agent.
 
 A degraded review has `"degraded": true` in `usage.json`, a skipped discovery a `skipped` entry.
 
@@ -111,7 +129,7 @@ A refusal pauses nothing, it is about this patch:
 - `alternate`: a `refused` entry, then the next agent that has not refused it takes over.
 - `claude`, `codex`, `agy` or `--agent`: the review fails, as any session error does.
 
-A review where an agent refused or was skipped is degraded.
+A review where an agent refused or was dropped is degraded.
 
 Every session's prompt header names its agent (`Agent: codex`).
 The review commands have each finding in `03-review-validated.md`, and each finding the summary names, carry `**Found by:** <agents>`: the header's agent for its own findings, plus the discovery pass (its subdir name) for findings that pass reported.
@@ -214,12 +232,6 @@ routes:
     prompt: 02-design.md
     output: 01-design-review.md
     shared: true               # prepend shared.md
-  - name: reply
-    prompt: 07-reply.md
-    output: 06-reply-draft.md
-    skip_if:                   # skip when this file matches
-      file: 05-summary.md
-      match: "^\\*\\*Post:\\*\\* (nothing to post|moot)"
   findings:                    # one-session route writing findings/F<n>.md files
   - name: review
     prompt: "../../commands/<name>/review-patch-findings.md"
@@ -451,6 +463,7 @@ commit_review:
   command: <name>:review-commits
   window: "02:00-05:00"   # local-time enqueue window (default shown)
   max_batch: 10           # max commits per session (default shown)
+  agents: [claude, agy]   # optional: each listed agent reviews every batch
 ```
 
 When the base-branch refresh pulls in new commits, the poller checks whether to enqueue a batch: only if the current local time falls inside the configured `window` AND at least 20 hours have passed since the last batch was enqueued (use `REVIEW_POLL_COMMITS_NOW=1` to bypass both for testing).
@@ -458,9 +471,17 @@ On first enablement, the poller baselines to `HEAD~20`, so the first batch cover
 
 Each batch enqueues `<project> commits <from>..<to>` with at most `max_batch` commits per session.
 The queue launches `bin/review-run --commits <project> <from>..<to>`, which runs the `command` (a slash command like `<name>:review-commits`) as one headless session on the refreshed base checkout - no ingest and no build step.
-Commit reviews run on the project's `review.agent` (`all` / `both` pick one agent like `alternate`, switching on a usage limit), claude on opus, have no phases, and log to `state/logs/<project>-commits-<from>-<to>/commits.jsonl` and `state/usage.log`.
+Without `agents`, commit reviews run on the project's `review.agent` (`all` / `both` pick one agent like `alternate`, switching on a usage limit) and log to `state/logs/<project>-commits-<from>-<to>/commits.jsonl`.
+With `agents`, each listed agent runs the command on the batch, one after another, logging to `commits-<agent>.jsonl`; the queue holds the batch while a listed agent has a short usage limit, and an agent with a long one (over 12h, also when hit mid-run) is skipped for that batch, logged with status `skipped`; the batch fails when every agent is skipped.
+`--agent` forces one agent and ignores the list.
+Claude runs on opus; per-agent `review.<agent>` model and effort settings apply.
+Commit reviews have no phases and log usage to `state/usage.log`.
+The command gets the running agent as `$AGENT`.
 
-The ledger `<name>/commit-reviews.log` (gitignored) records each reviewed commit: one line per commit, format `<timestamp> <sha> CLEAN|FLAGGED <subject>`.
+Flagged commits are written to `<name>/findings/c<sha>/v1/`, one `00-commit-review-<agent>.md` per agent that flagged it (older reviews: `00-commit-review.md`).
+The webapp lists `c<hex>` topics of a project with a `commit_review` section as a separate project, `<name>-commits`.
+
+The ledger `<name>/commit-reviews.log` (gitignored) records each reviewed commit: one line per commit, format `<timestamp> <sha> CLEAN|FLAGGED <agent> <subject>` (older lines have no agent).
 The poller's own progress is tracked in `state/poll.state`.
 
 ## Generic build hooks (reference, from the example workspace)

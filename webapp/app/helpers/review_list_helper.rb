@@ -1,5 +1,5 @@
 module ReviewListHelper
-  LIST_PARAMS = %w[project versions min route cost].freeze
+  LIST_PARAMS = %w[project versions min route cost q in].freeze
 
   SEVERITY_LABELS = {
     "bug" => "BUG", "likely_bug" => "LIKELY", "suspicious" => "SUSP",
@@ -20,7 +20,6 @@ module ReviewListHelper
     end
     return tag.span("none", class: "dim") if badges.empty?
 
-    badges << tag.span("#{r.post_count} to post", class: "dim") if r.post_count.to_i > 0
     safe_join(badges, " ")
   end
 

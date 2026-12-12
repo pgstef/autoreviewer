@@ -44,8 +44,9 @@ class PostgresFindingsRouteTest < Minitest::Test
       runner = ReviewRun::Runner.new(base_dir: BASE, workspace_dir: WS, state_dir: state, out: StringIO.new)
       text = runner.render(project: 'postgres', topic: topic, phase: 'review', route: 'findings')
       %w[triage.json redesign changed_files Scope rerun.json F<n> RESULT: 02-checks.md assessment.md ${REVIEW_BIN:?}/findings-build
-         ${REVIEW_BIN:?}/findings-metadata repro-lib.sh 06-reply-draft.md dismissed_by first_seen v*/tests/F*.sh].each { |s| assert_includes text, s }
+         ${REVIEW_BIN:?}/findings-metadata repro-lib.sh dismissed_by first_seen v*/tests/F*.sh].each { |s| assert_includes text, s }
       refute_includes text, '$OUTDIR'
+      refute_includes text, 'reply-draft'
       refute_includes text, '$ARGUMENTS'
       refute_includes text, '03-review-validated.md` with'
       assert text.ascii_only?, 'prompt must be ASCII'
